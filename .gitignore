@@ -14,3 +14,6 @@ dist/
 *.tsv
 *export*.json
 Supabase Snippet*
+
+# Claude bridge folder: notes between chats and Claude Code; local only
+handoff/
