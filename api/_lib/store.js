@@ -4,6 +4,7 @@
 
 import { createClient } from "@supabase/supabase-js";
 import { SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, assertSupabaseConfigured } from "./config.js";
+import { isManagerUser } from "./account-role.js";
 
 let _admin = null;
 export function admin() {
@@ -182,24 +183,26 @@ export async function getRailRequestById(id) {
   return { ...data, name: data.staff?.name || data.unmatched_name || "there" };
 }
 
-// True if the bearer token is a valid Supabase user (an authenticated manager).
 // The signed-in manager's own email, from their JWT — the ONLY address a
 // "send test to me" may go to (never an address the client supplies).
+// The clock tablet's account is not a manager (account-role.js).
 export async function managerEmail(token) {
   if (!token) return null;
   try {
     const { data, error } = await admin().auth.getUser(token);
-    return !error && data?.user?.email ? data.user.email : null;
+    return !error && isManagerUser(data?.user) && data.user.email ? data.user.email : null;
   } catch {
     return null;
   }
 }
 
+// True if the bearer token is a valid Supabase user who is a manager — any
+// signed-in account except the clock tablet's.
 export async function isManager(token) {
   if (!token) return false;
   try {
     const { data, error } = await admin().auth.getUser(token);
-    return !error && !!data?.user;
+    return !error && isManagerUser(data?.user);
   } catch {
     return false;
   }

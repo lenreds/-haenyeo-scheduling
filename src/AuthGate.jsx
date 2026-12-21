@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from "react";
 import { supabase } from "./lib/supabase.js";
-import Login from "./components/Login.jsx";
+import Login, { TabletAccountNotice } from "./components/Login.jsx";
 import SchedulingHub from "./App.jsx";
+import { isTabletUser } from "./lib/accountRole.js";
 
 // Gates the whole app behind a Supabase session. While the initial session is
 // resolving we render nothing (brief flash avoidance); no session -> Login;
@@ -29,6 +30,9 @@ function AuthedGate() {
 
   if (session === undefined) return null;
   if (!session) return <Login />;
+  // The clock tablet's account never opens the hub (migration 0034 refuses it
+  // every table, so the hub would only look empty).
+  if (isTabletUser(session.user)) return <TabletAccountNotice onSignOut={() => supabase.auth.signOut()} />;
 
   return <SchedulingHub session={session} onSignOut={() => supabase.auth.signOut()} />;
 }

@@ -20,8 +20,8 @@ import { makeLabeler, LABELS, incomingLabelForType } from "./_lib/labels.js";
 import { buildRawEmail } from "./_lib/reply.js";
 import { buildWelcomeEmail, buildNameNotMatchedReply } from "./_lib/emails.js";
 import {
-  admin, recordPoll, fetchStaffMinimal, insertGmailRail, gmailMessageExists,
-  registerStaffContact, insertInfoUpdate,
+  recordPoll, fetchStaffMinimal, insertGmailRail, gmailMessageExists,
+  registerStaffContact, insertInfoUpdate, isManager,
 } from "./_lib/store.js";
 
 async function authorize(req) {
@@ -29,12 +29,7 @@ async function authorize(req) {
   const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
   if (!token) return false;
   if (CRON_SECRET && token === CRON_SECRET) return true; // Vercel Cron
-  try {
-    const { data, error } = await admin().auth.getUser(token);
-    return !error && !!data?.user;
-  } catch {
-    return false;
-  }
+  return isManager(token); // any signed-in account except the clock tablet's
 }
 
 const emailAddr = (h) => {

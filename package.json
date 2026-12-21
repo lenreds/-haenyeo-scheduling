@@ -8,7 +8,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "test": "node --test \"src/lib/*.test.js\"",
-    "tipcheck": "node tools/tipcheck/check.mjs"
+    "tipcheck": "node tools/tipcheck/check.mjs",
+    "dbtest": "node --test \"tools/dbtest/*.test.mjs\""
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.45.0",
