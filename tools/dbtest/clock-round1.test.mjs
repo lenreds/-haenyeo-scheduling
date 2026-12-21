@@ -13,20 +13,47 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { freshDb, applyMigration, asUser, readRepo, MANAGER, TABLET } from "./supabase-stub.mjs";
+import { compareRosterEntries } from "../../src/lib/rosterOrder.js";
 
 const LOCKED_WEEK = "2026-12-14";
 const OPEN_WEEK = "2026-12-21";
 const GROUP_ROLE = { boh: "BOH", kitchen: "Kitchen", management: "Management" };
 
-// The roster exactly as the app builds it: staff_roles rows in sort_order, by role.
+// The roster exactly as the app builds it: staff_roles rows by sort_order, sorted with
+// the app's own comparator (src/lib/rosterOrder.js), by role.
 async function appRoster(db) {
   const { rows } = await db.query(`
-    select r.role, s.name, s.id from staff_roles r join staff s on s.id = r.staff_id
+    select r.role, s.name, s.id, r.sort_order from staff_roles r join staff s on s.id = r.staff_id
      where r.role in ('BOH','Kitchen','Management') order by r.sort_order`);
   const out = { boh: [], kitchen: [], management: [] };
-  for (const [gk, role] of Object.entries(GROUP_ROLE)) out[gk] = rows.filter((r) => r.role === role);
+  for (const [gk, role] of Object.entries(GROUP_ROLE)) {
+    out[gk] = rows.filter((r) => r.role === role)
+      .map((r) => ({ ...r, sort: r.sort_order }))
+      .sort(compareRosterEntries);
+  }
   return out;
 }
+
+// The commented checks under "-- Checks" in a migration: { "1": [chunk, …], … }, each
+// chunk one run of "--        "-indented SQL (a chunk may hold several statements).
+async function checkBlocks(file) {
+  const text = await readRepo(`supabase/migrations/${file}`);
+  const tail = text.slice(text.search(/^-- Checks/m));
+  const blocks = {};
+  for (const part of tail.split(/^--   (?=\d\)\s)/m).slice(1)) {
+    const n = part.match(/^(\d)\)/)[1];
+    const chunks = [];
+    let cur = [];
+    for (const line of part.split("\n")) {
+      if (/^--\s{8}/.test(line)) cur.push(line.replace(/^--\s{8}/, ""));
+      else if (cur.length) { chunks.push(cur.join("\n")); cur = []; }
+    }
+    if (cur.length) chunks.push(cur.join("\n"));
+    blocks[n] = chunks;
+  }
+  return blocks;
+}
+const lastRows = (results) => [...results].reverse().find((r) => r.fields && r.fields.length)?.rows || [];
 
 // What the app writes when a week is first touched (seedWeeklyPlaceholders):
 // every slot x 7 days, slot_name = the roster name at that index.
@@ -75,6 +102,13 @@ test.before(async () => {
       if (n === 2) await d.exec(await readRepo("supabase/seed.sql"));
     },
   });
+  // The live tie (21 Dec): Freddy and Temo share BOH sort_order 2, and Temo's record is
+  // older — so a tie broken by creation date would put Temo first, while the app (by
+  // name) shows Freddy first.
+  await db.exec(`
+    update staff set created_at = '2026-07-10' where name = 'Temo';
+    update staff set created_at = '2026-09-22' where name = 'Freddy';
+    update staff_roles set sort_order = 2 where role = 'BOH' and staff_id = (select id from staff where name = 'Freddy');`);
   await seedWeeks(db);
   roster = await appRoster(db);
   before = await snapshot(db);
@@ -91,6 +125,20 @@ test.before(async () => {
       const sql = (await readRepo(`supabase/migrations/${f}`))
         .replace("if new.staff_id is null and (tg_op = 'INSERT' or old.staff_id is null) then", "if new.staff_id is null then");
       await db.exec(sql);
+      continue;
+    }
+    // CONTROL=createdat breaks roster ties by creation date (the first draft): the BOH
+    // cells must then come out wrong.
+    if (process.env.CONTROL === "createdat" && f.startsWith("0032")) {
+      await db.exec((await readRepo(`supabase/migrations/${f}`)).replace('s.name collate "C", s.id', "s.created_at, s.name"));
+      continue;
+    }
+    // CONTROL=anyname fills cells whatever name is stored on them (the first draft):
+    // cells written for someone else must then come out wrong.
+    if (process.env.CONTROL === "anyname" && f.startsWith("0032")) {
+      await db.exec((await readRepo(`supabase/migrations/${f}`))
+        .replace("and (coalesce(w.slot_name, '') = '' or w.slot_name = r.staff_name)", "")
+        .replace("and (stored_name = '' or stored_name = r.staff_name)", ""));
       continue;
     }
     await applyMigration(db, f);
@@ -135,15 +183,22 @@ test("0032: no shift, name, timestamp or template cell changed", async () => {
   assert.equal(await snapshot(db), before);
 });
 
-test("0032: every cell carries the person the app shows in that slot", async () => {
-  const { rows } = await db.query("select group_key, slot_index, staff_id from weekly_placeholder_schedules");
-  let checked = 0;
+test("0032: each cell gets the person the app shows there — unless it was written for someone else", async () => {
+  const { rows } = await db.query("select group_key, slot_index, slot_name, staff_id from weekly_placeholder_schedules");
+  let checked = 0, filled = 0;
   for (const r of rows) {
     const person = roster[r.group_key][r.slot_index];
-    assert.equal(r.staff_id, person ? person.id : null, `${r.group_key} slot ${r.slot_index}`);
+    const agrees = person && (r.slot_name === "" || r.slot_name === person.name);
+    assert.equal(r.staff_id, agrees ? person.id : null, `${r.group_key} slot ${r.slot_index} (${r.slot_name})`);
     checked++;
+    if (r.staff_id) filled++;
   }
-  assert.ok(checked > 100, `checked ${checked} cells`);
+  assert.ok(checked > 100 && filled > 100, `checked ${checked} cells, ${filled} with a person`);
+  // the tie: Freddy (by name) sits above Temo on the BOH grid, and the cells say so
+  assert.deepEqual(roster.boh.map((p) => p.name).slice(0, 3), ["Hector", "Freddy", "Temo"]);
+  const boh1 = await db.query(`select distinct s.name from weekly_placeholder_schedules w join staff s on s.id = w.staff_id
+                                where w.group_key = 'boh' and w.slot_index = 1`);
+  assert.deepEqual(boh1.rows.map((r) => r.name), ["Freddy"]);
   const tmpl = await db.query("select group_key, slot_index, staff_id from placeholder_schedule");
   for (const r of tmpl.rows) {
     const person = roster[r.group_key][r.slot_index];
@@ -160,15 +215,51 @@ test("0032: Freddy and Jon are one record each, on both of their grids", async (
   assert.deepEqual(await g(jon), ["kitchen", "management"]);
 });
 
-test("0032: the leftover slot past the roster stays empty; the changed-hands slot is listed by check 2", async () => {
+test("0032: cells written for someone else stay empty and are listed by check 2; none carries the wrong person", async () => {
   const ghost = await db.query("select staff_id from weekly_placeholder_schedules where slot_name = 'Ghost'");
   assert.equal(ghost.rows[0].staff_id, null);
-  const sql = (await readRepo("supabase/migrations/0032_boh_slot_staff_ids.sql"))
-    .split("--   2)")[1].split("--   3)")[0].split("\n").filter((l) => /^--\s{8}/.test(l)).map((l) => l.replace(/^--\s{8}/, "")).join("\n");
-  const r = await db.query(sql);
-  const names = r.rows.map((x) => `${x.stored_name}->${x.shown_as}`);
+  const robert = await db.query("select count(*)::int n, count(staff_id)::int with_person from weekly_placeholder_schedules where slot_name = 'Robert'");
+  assert.equal(robert.rows[0].n, 7);
+  assert.equal(robert.rows[0].with_person, 0);
+  const [listQuery, mustBeEmpty] = (await checkBlocks("0032_boh_slot_staff_ids.sql"))["2"];
+  const names = lastRows(await db.exec(listQuery)).map((x) => `${x.stored_name}->${x.shown_now}`);
   assert.ok(names.includes("Robert->Oryan"), names.join(", "));
   assert.ok(names.includes("Ghost->null"), names.join(", "));
+  assert.deepEqual(lastRows(await db.exec(mustBeEmpty)), []);
+});
+
+test("0032: a new cell is filled only when its stored name agrees with the roster", async () => {
+  await asUser(db, MANAGER, async () => {
+    const put = (slot, wd, name) => db.query(`insert into weekly_placeholder_schedules (week_start, group_key, slot_index, slot_name, weekday, shift_type)
+      values ('2027-02-01', 'kitchen', $1, $2, $3, 'OFF') returning staff_id`, [slot, name, wd]);
+    assert.equal((await put(0, 0, roster.kitchen[0].name)).rows[0].staff_id, roster.kitchen[0].id);
+    assert.equal((await put(0, 1, "")).rows[0].staff_id, roster.kitchen[0].id);
+    assert.equal((await put(0, 2, "Someone Else")).rows[0].staff_id, null);
+    // the template has no stored name: by roster
+    const t = await db.query(`insert into placeholder_schedule (group_key, slot_index, weekday, shift_type) values ('kitchen', 0, 0, 'OFF')
+      on conflict (group_key, slot_index, weekday) do update set shift_type = excluded.shift_type returning staff_id`);
+    assert.equal(t.rows[0].staff_id, roster.kitchen[0].id);
+  });
+});
+
+test("0032: the database and the app agree on every grid's order, ties included", async () => {
+  await db.exec("begin");
+  try {
+    // two ties whose name order is the opposite of their creation order
+    await db.exec(`
+      insert into staff (name, role, section, created_at) values ('Zed', 'Kitchen', 'Kitchen', '2020-01-01'), ('Abe', 'Kitchen', 'Kitchen', '2021-01-01'),
+                                                              ('abe', 'Kitchen', 'Kitchen', '2019-01-01');
+      insert into staff_roles (staff_id, role, is_primary, sort_order)
+        select id, 'Kitchen', true, 40 from staff where name in ('Zed', 'Abe', 'abe');`);
+    const app = await appRoster(db);
+    const { rows } = await db.query("select group_key, slot_index, staff_name from public.slot_roster() order by 1, 2");
+    for (const gk of Object.keys(GROUP_ROLE)) {
+      assert.deepEqual(rows.filter((r) => r.group_key === gk).map((r) => r.staff_name), app[gk].map((p) => p.name), gk);
+    }
+    assert.deepEqual(app.kitchen.slice(-3).map((p) => p.name), ["Abe", "Zed", "abe"]);
+  } finally {
+    await db.exec("rollback");
+  }
 });
 
 test("0032: the app's writes (as a manager) still work and get the staff ID", async () => {
@@ -220,16 +311,18 @@ test("0032: deleting a staff member on a locked week still works; their cells em
   await db.query("insert into staff_roles (staff_id, role, is_primary, sort_order) values ($1, 'Kitchen', true, -1)", [tmp]);
   const slot = (await appRoster(db)).kitchen.findIndex((p) => p.id === tmp);
   assert.equal(slot, 0);
+  // one cell named for them, one with no stored name (both are theirs: the roster puts them there)
   await db.query(`insert into weekly_placeholder_schedules (week_start, group_key, slot_index, slot_name, weekday, shift_type)
-                  values ($1, 'kitchen', $2, 'Tmp', 0, 'MID_12_8')`, [week, slot]);
+                  values ($1, 'kitchen', $2, 'Tmp', 0, 'MID_12_8'), ($1, 'kitchen', $2, '', 1, 'MID_12_8')`, [week, slot]);
   await db.query("insert into schedule_weeks (week_start, section, locked, locked_at) values ($1, 'BOHKITCHEN', true, now())", [week]);
-  const filled = await db.query("select staff_id from weekly_placeholder_schedules where slot_name = 'Tmp'");
-  assert.equal(filled.rows[0].staff_id, tmp);
+  const cells = "select staff_id from weekly_placeholder_schedules where week_start = $1 and slot_index = $2 and group_key = 'kitchen' order by weekday";
+  const filled = await db.query(cells, [week, slot]);
+  assert.deepEqual(filled.rows.map((r) => r.staff_id), [tmp, tmp]);
   await asUser(db, MANAGER, () => db.query("delete from staff where id = $1", [tmp]));
   // (asUser rolls back — do it for real to see the after-state)
   await db.query("delete from staff where id = $1", [tmp]);
-  const after = await db.query("select staff_id from weekly_placeholder_schedules where slot_name = 'Tmp'");
-  assert.equal(after.rows[0].staff_id, null);
+  const after = await db.query(cells, [week, slot]);
+  assert.deepEqual(after.rows.map((r) => r.staff_id), [null, null]);
 });
 
 test("0032: running it again changes nothing", async () => {
@@ -423,6 +516,40 @@ test("0034: check 2 of the file, as written: the tablet sees 0 rows everywhere; 
   assert.deepEqual(tablet.rows.filter((r) => r.rows_seen !== 0), []);
   const manager = await asUser(db, MANAGER, () => db.query(select));
   assert.ok(manager.rows.filter((r) => r.rows_seen > 0).length >= 10, "manager sees the real counts");
+});
+
+test("0031–0034: every check written in the files runs as pasted", async () => {
+  let ran = 0;
+  for (const f of ["0031_staff_clock_fields.sql", "0032_boh_slot_staff_ids.sql", "0033_time_punches.sql", "0034_tablet_login.sql"]) {
+    const blocks = await checkBlocks(f);
+    assert.ok(Object.keys(blocks).length >= 2, `${f}: found ${Object.keys(blocks).length} checks`);
+    for (const [n, chunks] of Object.entries(blocks)) {
+      for (const sql of chunks) {
+        try {
+          await db.exec(sql);
+          ran++;
+        } catch (e) {
+          await db.exec("rollback").catch(() => {});
+          // 0034 check 5 is meant to be refused
+          if (f.startsWith("0034") && n === "5" && /row-level security/.test(e.message)) { ran++; continue; }
+          assert.fail(`${f} check ${n} failed: ${e.message}\n${sql}`);
+        }
+      }
+    }
+  }
+  assert.ok(ran >= 16, `ran ${ran} check queries`);
+});
+
+test("0034: Supabase's rls_auto_enable (live, security definer) can't be called by the tablet", async () => {
+  // Stand-in with the live signature: an event-trigger function. Postgres refuses to run
+  // one as a plain function call, so its security-definer rights are out of reach.
+  await db.exec(`create or replace function public.rls_auto_enable() returns event_trigger
+    language plpgsql security definer as $$ begin end $$;`);
+  try {
+    await assert.rejects(asUser(db, TABLET, () => db.query("select public.rls_auto_enable()")), /trigger/);
+  } finally {
+    await db.exec("drop function public.rls_auto_enable()");
+  }
 });
 
 test("0031–0034: running them all again changes nothing", async () => {

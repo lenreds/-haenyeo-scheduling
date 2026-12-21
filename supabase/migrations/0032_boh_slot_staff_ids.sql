@@ -5,15 +5,18 @@
 -- Today a cell in those grids is (group, slot number, weekday) plus a text copy of the
 -- name (slot_name, on the weekly rows). Who sits in slot 0, 1, 2 … comes from
 -- staff_roles: the people holding that grid's role (BOH / Kitchen / Management) in
--- sort_order — the app builds its rosters exactly that way. Every clock punch must point
--- at a real staff record, so each cell now stores the staff ID as well.
+-- sort_order — the app builds its rosters exactly that way, and writes the name it shows
+-- in that row into slot_name ("" for rows past the end of the roster). Every clock punch
+-- must point at a real staff record, so each cell now stores the staff ID as well.
 --
 -- What it does:
 --   1. An optional staff_id column on placeholder_schedule (the template) and
 --      weekly_placeholder_schedules (the weeks). Deleting a staff member clears it.
---   2. Backfill: every cell gets the person the app shows in that slot today (the same
---      rule, via public.slot_roster()). slot_name is NOT touched: the old names stay
---      readable, and check 2 lists every cell where the two disagree.
+--   2. Backfill: a week cell gets the person the app shows in that slot today ONLY when
+--      the name stored on the cell agrees (or is blank). A cell written for someone else
+--      — a slot that changed hands, a person since deleted — is left without a person
+--      rather than given the wrong one; check 2 lists them. slot_name is NOT touched.
+--      Template cells have no stored name and get the person the app shows.
 --   3. A trigger fills staff_id on any new cell written without one, by the same rule.
 --      Every copy of the app open today writes cells without it, so no schedule code
 --      changes: the grids still read and write by slot exactly as before. A cell whose
@@ -21,10 +24,10 @@
 --   4. The 0027 lock guard also refuses moving a locked week's cell to a DIFFERENT person.
 --      Filling an empty staff_id, or clearing it (staff deleted), stays allowed.
 --
--- Ties: if two people in one grid share a sort_order, the app's order between them is
--- whatever order the database happened to return. This migration breaks such ties by
--- when the staff record was created, then name; check 3 lists any ties so they can be
--- given distinct sort_order values first.
+-- Ties: the Staff tab saves a person's position as their current row number, so after a
+-- deletion two people can share a sort_order (live on 21 Dec: Freddy and Temo, both 2).
+-- Ties are broken by name (code-point order), here and in the app (src/lib/rosterOrder.js),
+-- so both always agree on who sits in each slot.
 
 -- 1) columns -----------------------------------------------------------------------
 alter table public.placeholder_schedule
@@ -38,7 +41,7 @@ create index if not exists idx_weekly_placeholder_staff on public.weekly_placeho
 comment on column public.placeholder_schedule.staff_id is
   'Who this template slot is (0032). Filled from staff_roles order; slot_index stays what the grids read.';
 comment on column public.weekly_placeholder_schedules.staff_id is
-  'Who this cell is (0032). Filled from staff_roles order when written; slot_name kept as the old text copy.';
+  'Who this cell is (0032). Filled when written, only if slot_name agrees with the roster; slot_name kept as the old text copy.';
 
 -- 2) the roster rule, in one place -------------------------------------------------------
 create or replace function public.slot_roster()
@@ -47,7 +50,7 @@ language sql
 stable
 as $$
   select case r.role when 'BOH' then 'boh' when 'Kitchen' then 'kitchen' else 'management' end,
-         (row_number() over (partition by r.role order by r.sort_order, s.created_at, s.name) - 1)::integer,
+         (row_number() over (partition by r.role order by r.sort_order, s.name collate "C", s.id) - 1)::integer,
          r.staff_id,
          s.name
     from public.staff_roles r
@@ -56,7 +59,7 @@ as $$
 $$;
 
 comment on function public.slot_roster() is
-  'Read-only: who sits in each BOH / Kitchen / Management slot, as the app builds its rosters (staff_roles by sort_order).';
+  'Read-only: who sits in each BOH / Kitchen / Management slot, as the app builds its rosters (staff_roles by sort_order, ties by name).';
 
 -- 3) backfill (the lock guard allows it: no shift, week, group, slot or weekday changes) --
 -- First run only: once any cell has a person, a re-run leaves every cell alone, so a
@@ -78,7 +81,8 @@ begin
       from public.slot_roster() r
      where w.staff_id is null
        and r.group_key = w.group_key
-       and r.slot_index = w.slot_index;
+       and r.slot_index = w.slot_index
+       and (coalesce(w.slot_name, '') = '' or w.slot_name = r.staff_name);
   end if;
 end $$;
 
@@ -86,16 +90,20 @@ end $$;
 -- Fills only a cell that never had a person: a new row, or an old row still empty. A
 -- cell CLEARED by a staff delete (on delete set null) stays empty — re-filling it would
 -- hand that person's past shifts to whoever now sits in the slot (and, on a locked week,
--- make the staff delete fail).
+-- make the staff delete fail). A week cell whose stored name is someone else stays empty
+-- too. (The template table has no slot_name; to_jsonb reads it as missing.)
 create or replace function public.placeholder_fill_staff_id()
 returns trigger
 language plpgsql
 as $$
+declare
+  stored_name text := coalesce(to_jsonb(new) ->> 'slot_name', '');
 begin
   if new.staff_id is null and (tg_op = 'INSERT' or old.staff_id is null) then
     select r.staff_id into new.staff_id
       from public.slot_roster() r
-     where r.group_key = new.group_key and r.slot_index = new.slot_index;
+     where r.group_key = new.group_key and r.slot_index = new.slot_index
+       and (stored_name = '' or stored_name = r.staff_name);
   end if;
   return new;
 end
@@ -164,27 +172,32 @@ end
 $$;
 
 -- Checks (read-only):
---   1) every cell has a person, except slots past the end of a roster:
+--   1) cells with and without a person:
 --        select 'template' as src, group_key, count(*) as cells, count(*) filter (where staff_id is null) as no_person
 --          from public.placeholder_schedule group by group_key
 --        union all
 --        select 'weeks', group_key, count(*), count(*) filter (where staff_id is null)
 --          from public.weekly_placeholder_schedules group by group_key
 --        order by 1, 2;
---   2) cells whose stored name differs from the person the app shows there now
---      (slots that changed hands, e.g. after someone was deleted) — look these over:
---        select w.group_key, w.slot_index, w.slot_name as stored_name, s.name as shown_as,
+--   2) week cells written for someone who isn't in that slot now — left without a person
+--      (on 21 Dec: older weeks only — Hector, Ajuma, Oryan, Lenis and the pre-November
+--      Kitchen order). Blank stored names are rows past the end of a roster:
+--        select w.group_key, w.slot_index, w.slot_name as stored_name, r.staff_name as shown_now,
 --               count(*) as cells, min(w.week_start) as first_week, max(w.week_start) as last_week
 --          from public.weekly_placeholder_schedules w
---          left join public.staff s on s.id = w.staff_id
---         where coalesce(w.slot_name, '') <> coalesce(s.name, '')
+--          left join public.slot_roster() r on r.group_key = w.group_key and r.slot_index = w.slot_index
+--         where w.staff_id is null and coalesce(w.slot_name, '') <> ''
 --         group by 1, 2, 3, 4 order by 1, 2, 6;
---   3) ties in a grid's order (should be none):
---        select role, sort_order, string_agg(s.name, ', ') as people
+--      and this must return no rows (a person on a cell written for someone else):
+--        select w.week_start, w.group_key, w.slot_index, w.slot_name, s.name
+--          from public.weekly_placeholder_schedules w join public.staff s on s.id = w.staff_id
+--         where coalesce(w.slot_name, '') not in ('', s.name);
+--   3) ties in a grid's order (allowed; broken by name, here and in the app):
+--        select r.role, r.sort_order, string_agg(s.name, ', ' order by s.name collate "C") as people
 --          from public.staff_roles r join public.staff s on s.id = r.staff_id
---         where role in ('BOH','Kitchen','Management')
---         group by role, sort_order having count(*) > 1;
---   4) the roster as the database now reads it:
+--         where r.role in ('BOH','Kitchen','Management')
+--         group by r.role, r.sort_order having count(*) > 1;
+--   4) the roster as the database now reads it (must match the grids on screen):
 --        select * from public.slot_roster() order by 1, 2;
 --   5) triggers present and ENABLED ('O'):
 --        select tgrelid::regclass, tgname, tgenabled from pg_trigger

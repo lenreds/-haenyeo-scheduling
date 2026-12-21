@@ -97,6 +97,7 @@ import {
 } from "./lib/tipRules.js";
 import { TIP_STATUS_COLUMNS, applyTipChanges, describeConflicts, diffTipRow, rowIsFrozen, withoutConflicts } from "./lib/tipSave.js";
 import { upcomingTimeOff } from "./lib/upcomingOff.js";
+import { compareRosterEntries } from "./lib/rosterOrder.js";
 import { hoursBetween } from "./lib/tipTimes.js";
 import { calcTips, sheetCalcVersion } from "./lib/tipMath.js";
 import { ackEntry, tipSheetProblems, zeroesAllAcked } from "./lib/tipGuard.js";
@@ -3557,7 +3558,7 @@ export default function SchedulingHub({ session, onSignOut }) {
           setStaffRolesMap(byName);
           const rosterNames = {};
           Object.entries(rosters).forEach(([gk, list]) => {
-            rosterNames[gk] = list.sort((a, b) => a.sort - b.sort).map((x) => x.name);
+            rosterNames[gk] = list.sort(compareRosterEntries).map((x) => x.name);
           });
           if (rosterNames.boh.length) setGroupRosters(rosterNames);
         }

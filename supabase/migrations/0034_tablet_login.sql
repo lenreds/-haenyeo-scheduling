@@ -94,8 +94,10 @@ end $$;
 --        rollback;
 --      Expect staff, tip_sheets, weekly_schedules … to show their usual counts.
 --
---   4) views and security-definer functions in public (expect none, or tell Claude Code:
---      a view runs as its owner and would skip the no_tablet rule):
+--   4) views and security-definer functions in public. Expect exactly one row,
+--      'definer function | rls_auto_enable': Supabase's own event trigger that turns RLS on
+--      for new tables (it can't be called as a function). Anything else, tell Claude Code:
+--      a view or definer function runs as its owner and would skip the no_tablet rule.
 --        select 'view' as kind, table_name as name from information_schema.views where table_schema = 'public'
 --        union all
 --        select 'definer function', p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
