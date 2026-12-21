@@ -19,7 +19,8 @@
 --
 -- Not covered here (the code commit with this migration does it): the /api endpoints
 -- that send emails accept any signed-in user; they now refuse the tablet too. Create the
--- tablet account only after this migration AND that code are live — see check 4.
+-- tablet account only after this migration's checks 1–5 pass AND that code is live on
+-- the production site.
 --
 -- A table added later needs its own no_tablet policy (or rerun the block below).
 --
@@ -93,7 +94,15 @@ end $$;
 --        rollback;
 --      Expect staff, tip_sheets, weekly_schedules … to show their usual counts.
 --
---   4) the tablet can't write either (expect "new row violates row-level security policy"):
+--   4) views and security-definer functions in public (expect none, or tell Claude Code:
+--      a view runs as its owner and would skip the no_tablet rule):
+--        select 'view' as kind, table_name as name from information_schema.views where table_schema = 'public'
+--        union all
+--        select 'definer function', p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+--         where n.nspname = 'public' and p.prosecdef
+--        order by 1, 2;
+--
+--   5) the tablet can't write either (expect "new row violates row-level security policy"):
 --        begin;
 --        select set_config('request.jwt.claims',
 --          '{"role":"authenticated","app_metadata":{"role":"tablet"}}', true);
