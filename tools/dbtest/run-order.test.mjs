@@ -54,7 +54,7 @@ const onScreen = async (db, role) => (await db.query(
   .rows.sort(compareRosterEntries).map((r) => r.name);
 
 // What the Staff tab saves for a NEW person: position = rows on screen.
-const addHectorOnStaffTab = async (db) => addToGrid(db, "Hector", "BOH", (await onScreen(db, "BOH")).length);
+const addHectorOnStaffTab = async (db, typed = "Hector") => addToGrid(db, typed, "BOH", (await onScreen(db, "BOH")).length);
 
 const whoHas = async (db, gk, slot, week) => (await db.query(`
   select distinct coalesce(s.name, '(nobody)') as name from weekly_placeholder_schedules w left join staff s on s.id = w.staff_id
@@ -102,6 +102,54 @@ for (const hectorFirst of [true, false]) {
     assert.deepEqual(await whoHas(db, "kitchen", 1, -8), ["(nobody)"]);
   });
 }
+
+test('Hector saved as "hector" (22 Dec): the file corrects the name, keeps his record, and the run order works', async () => {
+  const db = await liveLike();
+  await addHectorOnStaffTab(db, "hector");
+  const id = (await db.query("select id from staff where name = 'hector'")).rows[0].id;
+  // a shift changed in his row since then, in this week and in a locked one
+  await db.exec(`update weekly_placeholder_schedules set slot_name = 'hector', shift_type = 'MID_12_8'
+                   where group_key = 'boh' and slot_index = 2 and weekday = 0 and week_start >= date_trunc('week', now() at time zone 'America/New_York')::date;
+                 insert into schedule_weeks (week_start, section, locked, locked_at)
+                   values (date_trunc('week', now() at time zone 'America/New_York')::date + 7, 'BOHKITCHEN', true, now());`);
+  const rest = async () => JSON.stringify([
+    (await db.query("select id, week_start, group_key, slot_index, weekday, shift_type, updated_at from weekly_placeholder_schedules order by id")).rows,
+    (await db.query("select id, slot_name from weekly_placeholder_schedules where slot_name <> 'hector' and slot_name <> 'Hector' order by id")).rows,
+    (await db.query("select id, role, section, active, created_at from staff order by id")).rows,
+    (await db.query("select name from staff where lower(name) <> 'hector' order by name")).rows,
+  ]);
+  const before = await rest();
+  await db.exec(await readRepo(POSITIONS));
+  await db.exec(await readRepo(POSITIONS)); // again: changes nothing
+  assert.equal(await rest(), before);
+  assert.deepEqual((await db.query("select id, name from staff where lower(name) = 'hector'")).rows, [{ id, name: "Hector" }]);
+  assert.deepEqual(await onScreen(db, "BOH"), ["Freddy", "Temo", "Hector"]);
+  for (const f of MIGRATIONS) await applyMigration(db, f);
+  for (const w of [0, 1]) {
+    assert.deepEqual(await whoHas(db, "boh", 1, w), ["Temo"]);
+    assert.deepEqual(await whoHas(db, "boh", 2, w), ["Hector"]);
+  }
+});
+
+test("the positions file keeps the wrong name if it has to refuse, and refuses two Hectors", async () => {
+  const db = await liveLike();
+  await addHectorOnStaffTab(db, "hector");
+  const state = async () => JSON.stringify([
+    (await db.query("select id, name from staff order by id")).rows,
+    (await db.query("select id, sort_order from staff_roles order by id")).rows,
+    (await db.query("select id, slot_name from weekly_placeholder_schedules order by id")).rows]);
+  // his name got saved on Temo's row
+  await db.exec(`update weekly_placeholder_schedules set slot_name = 'hector' where group_key = 'boh' and slot_index = 1 and weekday = 0
+                   and week_start = date_trunc('week', now() at time zone 'America/New_York')::date`);
+  let before = await state();
+  await assert.rejects(db.exec(await readRepo(POSITIONS)), /Nothing changed.*boh row 2 was saved as Hector/);
+  assert.equal(await state(), before, "all of it or none of it");
+  await db.exec("update weekly_placeholder_schedules set slot_name = 'Temo' where slot_name = 'hector'");
+  await addToGrid(db, "Hector", "BOH", 3);
+  before = await state();
+  await assert.rejects(db.exec(await readRepo(POSITIONS)), /Nothing changed.*more than one Hector/);
+  assert.equal(await state(), before);
+});
 
 test("the positions file touches nothing but the positions", async () => {
   const db = await liveLike();

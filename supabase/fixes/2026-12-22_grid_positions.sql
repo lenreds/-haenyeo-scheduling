@@ -1,7 +1,8 @@
 -- BOH / Kitchen / Management grids: give every person their own row number (0, 1, 2 …).
 -- Run in the Supabase SQL editor BEFORE migration 0032. Safe to run more than once, and
 -- safe whether or not Hector has been added yet. Emails nobody. Changes only
--- staff_roles.sort_order; no shift, name or schedule cell is touched.
+-- staff_roles.sort_order, plus one name: a BOH person saved as "hector" (any capitals or
+-- stray spaces) becomes "Hector". No shift is touched. All of it happens, or none of it.
 --
 -- Why: the grids read shifts by row number, and the Staff tab saves a person's position as
 -- "how many rows are on screen". That only works while the saved numbers are 0, 1, 2 …
@@ -28,7 +29,25 @@ declare
   ]';
   this_week date := date_trunc('week', now() at time zone 'America/New_York')::date;
   problem text;
+  typed text;
 begin
+  -- 22 Dec: Hector was saved on the Staff tab as "hector". Fixed here, not by renaming him
+  -- in the app: the Staff tab moves a renamed person to the end of the grid. The other SQL
+  -- files look for "Hector" exactly. Same staff record, same ID.
+  select string_agg(s.name, ', ' order by s.name) into problem
+    from public.staff s where lower(btrim(s.name)) = 'hector' having count(*) > 1;
+  if problem is not null then
+    raise exception 'Nothing changed. There is more than one Hector: %. Tell Claude Code.', problem;
+  end if;
+  select s.name into typed
+    from public.staff s join public.staff_roles r on r.staff_id = s.id and r.role = 'BOH'
+   where lower(btrim(s.name)) = 'hector' and s.name <> 'Hector';
+  if typed is not null then
+    update public.staff set name = 'Hector' where name = typed;
+    -- shifts saved in his row since then carry the name as typed
+    update public.weekly_placeholder_schedules set slot_name = 'Hector' where group_key = 'boh' and slot_name = typed;
+  end if;
+
   select string_agg(s.name || ' (' || r.role || ')', ', ' order by r.role, s.name) into problem
     from public.staff_roles r
     join public.staff s on s.id = r.staff_id
