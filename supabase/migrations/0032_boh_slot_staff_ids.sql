@@ -13,9 +13,12 @@
 --   1. An optional staff_id column on placeholder_schedule (the template) and
 --      weekly_placeholder_schedules (the weeks). Deleting a staff member clears it.
 --   2. Backfill: a week cell gets the person the app shows in that slot today ONLY when
---      the name stored on the cell agrees (or is blank). A cell written for someone else
---      — a slot that changed hands, a person since deleted — is left without a person
---      rather than given the wrong one; check 2 lists them. slot_name is NOT touched.
+--      the name stored on the cell agrees. A cell written for someone else — a slot that
+--      changed hands, a person since deleted — is left without a person rather than given
+--      the wrong one; check 2 lists them. A cell with NO stored name was past the end of
+--      the roster when written: from this week on it goes to whoever now has that row (the
+--      screen shows them those shifts); in past weeks nobody was there, so it stays empty.
+--      slot_name is NOT touched.
 --      Template cells have no stored name and get the person the app shows.
 --   3. A trigger fills staff_id on any new cell written without one, by the same rule.
 --      Every copy of the app open today writes cells without it, so no schedule code
@@ -24,10 +27,11 @@
 --   4. The 0027 lock guard also refuses moving a locked week's cell to a DIFFERENT person.
 --      Filling an empty staff_id, or clearing it (staff deleted), stays allowed.
 --
--- Ties: the Staff tab saves a person's position as their current row number, so after a
--- deletion two people can share a sort_order (live on 21 Dec: Freddy and Temo, both 2).
--- Ties are broken by name (code-point order), here and in the app (src/lib/rosterOrder.js),
--- so both always agree on who sits in each slot.
+-- Run supabase/fixes/2026-12-22_grid_positions.sql FIRST: the Staff tab saves a person's
+-- position as their current row number, so after a deletion two people can share a
+-- sort_order (live on 21 Dec: Freddy and Temo, both 2) and a new person can land in the
+-- middle. That file gives every row its own number. As a backstop, ties are broken by name
+-- (code-point order), here and in the app (src/lib/rosterOrder.js), so both always agree.
 
 -- 1) columns -----------------------------------------------------------------------
 alter table public.placeholder_schedule
@@ -82,7 +86,9 @@ begin
      where w.staff_id is null
        and r.group_key = w.group_key
        and r.slot_index = w.slot_index
-       and (coalesce(w.slot_name, '') = '' or w.slot_name = r.staff_name);
+       and (w.slot_name = r.staff_name
+            or (coalesce(w.slot_name, '') = ''
+                and w.week_start >= date_trunc('week', now() at time zone 'America/New_York')::date));
   end if;
 end $$;
 
@@ -192,7 +198,7 @@ $$;
 --        select w.week_start, w.group_key, w.slot_index, w.slot_name, s.name
 --          from public.weekly_placeholder_schedules w join public.staff s on s.id = w.staff_id
 --         where coalesce(w.slot_name, '') not in ('', s.name);
---   3) ties in a grid's order (allowed; broken by name, here and in the app):
+--   3) ties in a grid's order (none, once 2026-12-22_grid_positions.sql has run):
 --        select r.role, r.sort_order, string_agg(s.name, ', ' order by s.name collate "C") as people
 --          from public.staff_roles r join public.staff s on s.id = r.staff_id
 --         where r.role in ('BOH','Kitchen','Management')

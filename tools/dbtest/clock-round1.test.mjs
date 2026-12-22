@@ -79,6 +79,10 @@ async function seedWeeks(db) {
   // A cell past the end of the kitchen roster (left over from an older roster).
   await db.query(`insert into weekly_placeholder_schedules (week_start, group_key, slot_index, slot_name, weekday, shift_type)
                   values ($1, 'kitchen', 9, 'Ghost', 0, 'OFF')`, [OPEN_WEEK]);
+  // Cells with no stored name (past the end of the roster when written) in a row someone
+  // has now: one week long gone, one far ahead.
+  await db.query(`insert into weekly_placeholder_schedules (week_start, group_key, slot_index, slot_name, weekday, shift_type)
+                  values ('2020-01-06', 'boh', 0, '', 0, 'BOH_STD'), ('2099-01-05', 'boh', 0, '', 0, 'BOH_STD')`);
   // Lock BOH & Kitchen for the first week (as the Set Schedule lock does).
   await db.query(`insert into schedule_weeks (week_start, section, locked, locked_at) values ($1, 'BOHKITCHEN', true, now())`, [LOCKED_WEEK]);
 }
@@ -137,7 +141,7 @@ test.before(async () => {
     // cells written for someone else must then come out wrong.
     if (process.env.CONTROL === "anyname" && f.startsWith("0032")) {
       await db.exec((await readRepo(`supabase/migrations/${f}`))
-        .replace("and (coalesce(w.slot_name, '') = '' or w.slot_name = r.staff_name)", "")
+        .replace(/and \(w\.slot_name = r\.staff_name[\s\S]*?::date\)\);/, ";")
         .replace("and (stored_name = '' or stored_name = r.staff_name)", ""));
       continue;
     }
@@ -184,12 +188,13 @@ test("0032: no shift, name, timestamp or template cell changed", async () => {
 });
 
 test("0032: each cell gets the person the app shows there — unless it was written for someone else", async () => {
-  const { rows } = await db.query("select group_key, slot_index, slot_name, staff_id from weekly_placeholder_schedules");
+  const { rows } = await db.query("select week_start::text, group_key, slot_index, slot_name, staff_id from weekly_placeholder_schedules");
   let checked = 0, filled = 0;
   for (const r of rows) {
     const person = roster[r.group_key][r.slot_index];
-    const agrees = person && (r.slot_name === "" || r.slot_name === person.name);
-    assert.equal(r.staff_id, agrees ? person.id : null, `${r.group_key} slot ${r.slot_index} (${r.slot_name})`);
+    // no stored name: theirs from this week on (the far-ahead week), nobody's in the past
+    const agrees = person && (r.slot_name === person.name || (r.slot_name === "" && r.week_start === "2099-01-05"));
+    assert.equal(r.staff_id, agrees ? person.id : null, `${r.week_start} ${r.group_key} slot ${r.slot_index} (${r.slot_name})`);
     checked++;
     if (r.staff_id) filled++;
   }
