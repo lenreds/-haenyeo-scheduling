@@ -8,7 +8,7 @@ import react from "@vitejs/plugin-react";
 // skips sign-in. So any build that can see the flag — from the shell, from
 // Vercel's environment variables, or from an .env file loaded for that mode —
 // fails here, loudly, whatever its value. Dev servers are unaffected.
-function refuseAuthBypassInBuilds(command, mode) {
+export function refuseAuthBypassInBuilds(command, mode) {
   if (command !== "build") return;
   const fromFiles = loadEnv(mode, process.cwd(), "");
   const sources = [];

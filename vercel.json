@@ -1,5 +1,8 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    { "source": "/clock", "destination": "/clock.html" }
+  ],
   "crons": [
     { "path": "/api/poll", "schedule": "0 9 * * *" }
   ]
