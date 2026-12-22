@@ -48,7 +48,32 @@ const SUPABASE_PRELUDE = `
   $$;
   grant execute on all functions in schema auth to anon, authenticated, service_role;
   create extension if not exists pgcrypto;
+
+  -- pg_cron isn't in PGlite: the same three functions, recording what was scheduled.
+  create schema cron;
+  create table cron.job (jobid serial primary key, jobname text unique, schedule text, command text, active boolean default true);
+  create table cron.job_run_details (jobid int, status text, return_message text, start_time timestamptz, end_time timestamptz);
+  create function cron.schedule(text, text, text) returns bigint language sql as $$
+    insert into cron.job (jobname, schedule, command) values ($1, $2, $3)
+    on conflict (jobname) do update set schedule = excluded.schedule, command = excluded.command returning jobid
+  $$;
+  create function cron.unschedule(text) returns boolean language sql as $$ delete from cron.job where jobname = $1 returning true $$;
 `;
+
+// Same as asUser, but what fn did is kept (for flows of several calls).
+export async function asUserKeep(db, claims, fn) {
+  await db.exec("begin");
+  try {
+    await db.query("select set_config('request.jwt.claims', $1, true)", [JSON.stringify(claims)]);
+    await db.exec("set local role authenticated");
+    const out = await fn();
+    await db.exec("commit");
+    return out;
+  } catch (e) {
+    await db.exec("rollback");
+    throw e;
+  }
+}
 
 export async function listMigrations() {
   const dir = path.join(repo, "supabase", "migrations");
@@ -61,8 +86,9 @@ export async function readRepo(rel) {
 
 // Fresh database with the Supabase prelude. `upTo` = last migration number to
 // apply (inclusive); `between` = callback(db, number) run before each one, so a
-// test can put data in place at the point the live database had it.
-export async function freshDb({ upTo = 9999, between } = {}) {
+// test can put data in place at the point the live database had it. `change` = (file, sql)
+// -> sql, to break one rule on purpose and see a test catch it.
+export async function freshDb({ upTo = 9999, between, change } = {}) {
   const { PGlite, pgcrypto } = await loadPGlite();
   const db = new PGlite({ extensions: { pgcrypto } });
   await db.exec(SUPABASE_PRELUDE);
@@ -71,7 +97,8 @@ export async function freshDb({ upTo = 9999, between } = {}) {
     if (n > upTo) break;
     if (between) await between(db, n);
     try {
-      await db.exec(await readRepo(path.join("supabase", "migrations", f)));
+      const sql = await readRepo(path.join("supabase", "migrations", f));
+      await db.exec(change ? change(f, sql) : sql);
     } catch (e) {
       throw new Error(`migration ${f} failed: ${e.message}`);
     }
