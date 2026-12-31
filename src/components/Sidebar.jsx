@@ -10,17 +10,18 @@
 // Below ~900px the stylesheet lays the same markup out as a top bar.
 import React from "react";
 import {
-  Inbox, CalendarDays, Receipt, Table2, Users, FileText, UtensilsCrossed,
+  Inbox, CalendarDays, Receipt, Table2, Users, FileText, UtensilsCrossed, Folder,
   Sun, Moon, LogOut,
 } from "lucide-react";
 
-// Same tabs, same order, same keys as the old tab bar.
+// Same tabs, same order, same keys as the old tab bar, plus Files.
 export const NAV_ITEMS = [
   { key: "rail", label: "Rail", Icon: Inbox },
   { key: "calendar", label: "Calendar", Icon: CalendarDays },
   { key: "tips", label: "Tip Sheet", Icon: Receipt },
   { key: "template", label: "Set Schedule", Icon: Table2 },
   { key: "staff", label: "Staff", Icon: Users },
+  { key: "files", label: "Files", Icon: Folder },
   { key: "invoices", label: "Invoices", Icon: FileText },
   { key: "menu", label: "Menu", Icon: UtensilsCrossed },
 ];

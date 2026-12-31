@@ -103,6 +103,7 @@ import { calcTips, sheetCalcVersion } from "./lib/tipMath.js";
 import { ackEntry, tipSheetProblems, zeroesAllAcked } from "./lib/tipGuard.js";
 import { pickerMayOpen, scheduledStartMins } from "./lib/tipPickers.js";
 import { roleFromCode, normalizeShiftCode } from "./lib/shiftCodes.js";
+import { countDay, countLabel, countWeek, roleChipStyle, roleDotColor, roleName, roleShortName, roleTextColor, shortShiftCode } from "./lib/roleColors.js";
 import {
   GLANCE_ADD_ROLES, dayOfEntries, dayTypeFor, needsAck, planGlanceChange, replacementShift,
   shiftChoices, staffChoices, staffWarnings, tipSheetGuard, withEntries,
@@ -379,9 +380,11 @@ function cutChipStyle(label) {
 const FLOOR_CHECK_PASS = "✓ Reconciled with floor cash + CC";
 // A Set Schedule cell holding a code that isn't a current option: dashed red,
 // so it reads as something to query, never as a day off.
-const DEAD_CELL_STYLE = { color: "var(--warn-text)", borderColor: "var(--danger-text)", borderStyle: "dashed", background: "var(--danger-bg)" };
+const DEAD_CELL_STYLE = { color: "var(--danger-text)", borderColor: "var(--danger-text)", borderStyle: "dashed", background: "var(--danger-bg)" };
 // "Off" chip (Management grid): quiet, outline only, in theme tokens.
 const OFF_CHIP_DARK = { color: "var(--dim)", borderColor: "var(--line2)", background: "transparent" };
+// An Off day on the live Set Schedule grid: no colour, muted text.
+const OFF_CELL_STYLE = { color: "var(--txt2)", borderColor: "var(--line2)", background: "transparent" };
 // Coverage gap in the Calendar week view keeps its red warning.
 const GAP_CHIP_STYLE = { color: "var(--danger-text)", borderColor: "var(--danger-text)", background: "var(--danger-bg)" };
 // Cross-role label (CROSS-ROLE-LABEL-BRIEF): when someone works outside their
@@ -1324,7 +1327,7 @@ function railDatesMatch(datesStr, isoStr) {
 // write is wrapped and the app simply forgets the choice when it can't save.
 const THEME_KEY = "hmng-theme";
 const SIDEBAR_KEY = "hmng-sidebar-collapsed";
-const STAFF_SECTIONS_KEY = "hmng-staff-sections"; // { FOH: true/false, ... } open state per section
+const STAFF_OPEN_KEY = "hmng-staff-open"; // { "FOH": true, "FOH/Servers": true, ... } groups left open on the Staff tab
 // Staff tab, on screen only: the QR buttons kept visible (round 3, item 8b).
 // Every code still exists and prints — QR_CODES itself is untouched.
 const STAFF_QR_ON_SCREEN = ["reqoff", "register"];
@@ -1432,7 +1435,7 @@ export default function SchedulingHub({ session, onSignOut }) {
   const tipCardRef = useRef(null);
   const schedulePrintRef = useRef(null); // print-only mount for the branded schedule sheet
   const [infoUpdates, setInfoUpdates] = useState([]); // pending staff_info_updates
-  const [staffProfile, setStaffProfile] = useState(null); // open staff id in directory
+  const [staffProfile, setStaffProfile] = useState(null); // "<group>|<staff id>" of the one open person
   const [editingStaffId, setEditingStaffId] = useState(null); // which staff member is being edited in modal
   const [editingStaffEmail, setEditingStaffEmail] = useState("");
   const [editingStaffPhone, setEditingStaffPhone] = useState("");
@@ -1465,16 +1468,43 @@ export default function SchedulingHub({ session, onSignOut }) {
   // its collapsible sections (remembered per section).
   const [quickNoteOpen, setQuickNoteOpen] = useState(false);
   const [schedMenu, setSchedMenu] = useState(null); // 'saved' | 'print' | 'status'
+  // Set Schedule on a phone: the week as small chips, one tap opens a cell.
+  const [isPhone, setIsPhone] = useState(() => typeof window !== "undefined" && !!window.matchMedia?.("(max-width: 599px)").matches);
+  useEffect(() => {
+    const mq = window.matchMedia?.("(max-width: 599px)");
+    if (!mq) return undefined;
+    const on = () => setIsPhone(mq.matches);
+    on();
+    mq.addEventListener("change", on);
+    return () => mq.removeEventListener("change", on);
+  }, []);
+  const [cellSheet, setCellSheet] = useState(null); // { group, name, idx, weekday } | null
+  // True only while the live schedule card is being put on paper (Management's
+  // Save as PDF, or the browser's own Ctrl+P). The grid then renders exactly as
+  // it did before role colours: no tints, legend, counts or phone layout.
+  const [schedPlain, setSchedPlain] = useState(false);
+  useEffect(() => {
+    if (tab !== "template") return undefined;
+    const before = () => flushSync(() => setSchedPlain(true));
+    const after = () => setSchedPlain(false);
+    window.addEventListener("beforeprint", before);
+    window.addEventListener("afterprint", after);
+    return () => { window.removeEventListener("beforeprint", before); window.removeEventListener("afterprint", after); };
+  }, [tab]);
   const [addStaffOpen, setAddStaffOpen] = useState(false);
-  const [staffSectionsOpen, setStaffSectionsOpen] = useState(() => {
-    try { return JSON.parse(localStorage.getItem(STAFF_SECTIONS_KEY) || "{}") || {}; } catch { return {}; }
+  // Staff tab (colors-and-mobile): sections and FOH roles all start closed;
+  // the ones left open are remembered on this device.
+  const [staffOpen, setStaffOpen] = useState(() => {
+    try { return JSON.parse(localStorage.getItem(STAFF_OPEN_KEY) || "{}") || {}; } catch { return {}; }
   });
-  function staffSectionIsOpen(section) { return staffSectionsOpen[section] !== false; }
-  function toggleStaffSection(section) {
-    const next = { ...staffSectionsOpen, [section]: !staffSectionIsOpen(section) };
-    setStaffSectionsOpen(next);
-    try { localStorage.setItem(STAFF_SECTIONS_KEY, JSON.stringify(next)); } catch { /* not remembered */ }
+  function toggleStaffGroup(key) {
+    const next = { ...staffOpen, [key]: !staffOpen[key] };
+    setStaffOpen(next);
+    try { localStorage.setItem(STAFF_OPEN_KEY, JSON.stringify(next)); } catch { /* not remembered */ }
   }
+  const [staffSearch, setStaffSearch] = useState("");
+  const [staffMenu, setStaffMenu] = useState(null); // 'qr' | 'more' | null
+  const [staffRolesEdit, setStaffRolesEdit] = useState(false); // the open person's role boxes showing?
   // The Today at a Glance dialog (glance-staff, 2026-11-25):
   //   { mode: "replace", name, role, code, dateIso } — a row's ⇄ (Replace /
   //     Remove only);
@@ -3938,7 +3968,7 @@ export default function SchedulingHub({ session, onSignOut }) {
         Object.entries(idxByGroup).forEach(([gk, i]) => { if (next[gk]) next[gk] = next[gk].filter((_, j) => j !== i); });
         return next;
       });
-      if (staffProfile === (s.id || s.name)) setStaffProfile(null);
+      if (staffProfile?.endsWith(`|${s.id || s.name}`)) setStaffProfile(null);
       setStaffMsg(`Deleted ${s.name}.`);
     } catch (e) {
       console.error("Delete staff failed:", e);
@@ -4015,6 +4045,7 @@ export default function SchedulingHub({ session, onSignOut }) {
         // The standing BOH & Kitchen sheet is named by the day it was made, not a week.
         await exportSheetNodeAsPdf(node, isFoh ? `Haenyeo-Schedule-FOH-${range}.pdf` : `Haenyeo-Schedule-BOH-Kitchen-printed-${TODAY_ISO}.pdf`);
       } else if (scheduleCardRef.current) {
+        flushSync(() => setSchedPlain(true));
         await exportNodeAsPdf(scheduleCardRef.current, `Haenyeo-Schedule-Management-${range}.pdf`, {
           orientation: "landscape",
           header: { title: `Management — ${formatWeekRange(activeWeek)}` },
@@ -4024,6 +4055,7 @@ export default function SchedulingHub({ session, onSignOut }) {
     } catch (e) {
       console.error("Schedule PDF export failed:", e);
     }
+    setSchedPlain(false);
     setPdfBusy(null);
   }
   // Print the current sub-tab with the SAME branded renderer as the PDF/email
@@ -4984,57 +5016,312 @@ export default function SchedulingHub({ session, onSignOut }) {
     setPlaceholderShift("management", slotIdx, weekday, current === "OFF" ? "FM" : "OFF");
   }
 
-  // Render one BOH/Kitchen roster row (dropdown cells with cross-section blocking).
-  function renderGroupRow(groupKey, personName, idx) {
-    const row = activePlaceholders[groupKey]?.[idx] || ALL_OFF_WEEK;
-    const isYesPerson = personName.startsWith("Jenny") || personName.startsWith("Ajuma");
-    const opts = roleOptions[GROUP_ROLE[groupKey]] || [{ code: "OFF", label: "Off" }];
+  // ---- Set Schedule cells --------------------------------------------------
+  // One description of a cell, whichever grid it's in, so the full grid, the
+  // phone's week view, its pop-up editor and the "On shift" counts all read the
+  // same thing and save through the same handlers.
+  // group: 'foh' | 'kitchen' | 'boh' | 'management'; idx: the row in that
+  // group's roster (unused for FOH, whose cells are keyed by name).
+  function schedCell(group, name, idx, weekday) {
+    const c = { group, name, idx, weekday, timeOff: approvedOffFor(name, weekday), roles: [], cellRole: null, opts: null, dead: null, blocked: null };
+    if (group === "foh") {
+      c.code = (activePatterns[name] || ALL_OFF_WEEK)[weekday];
+      c.roles = staffRolesMap[name] || [fohRoster.find((p) => p.name === name)?.role];
+      c.cellRole = cellRoleSel[`${name}|${weekday}`] || roleFromCode(c.code) || c.roles[0];
+      c.opts = roleOptions[c.cellRole] || [{ code: "OFF", label: "Off" }];
+      c.dead = deadShiftOption(c.code, c.opts, sheetShiftLabel(c.code));
+    } else {
+      c.code = activePlaceholders[group]?.[idx]?.[weekday] || "OFF";
+      c.cellRole = GROUP_ROLE[group] || "Management";
+      if (group === "management") {
+        // Managers given the Expo role on the Staff tab get a dropdown (Off /
+        // FM / Expo shifts); the others toggle Off <-> FM.
+        c.opts = (staffRolesMap[name] || []).includes("Expo")
+          ? [
+              ...(roleOptions.Management || [{ code: "OFF", label: "Off" }, { code: "FM", label: "FM" }]),
+              ...(roleOptions.Expo || []).filter((o) => o.code !== "OFF"),
+            ]
+          : null;
+      } else {
+        c.opts = roleOptions[GROUP_ROLE[group]] || [{ code: "OFF", label: "Off" }];
+      }
+      if (c.opts) c.dead = deadShiftOption(c.code, c.opts, placeholderShiftLabel(group, name, c.code));
+      if (c.code === "OFF") c.blocked = crossSectionBlock(name, group, weekday);
+    }
+    c.value = !c.opts || c.dead || c.opts.some((o) => o.code === c.code) ? c.code : "OFF";
+    c.role = c.value === "OFF" ? null : roleForCell(c.value, c.cellRole);
+    c.working = !c.blocked && !isOffCell(c.value);
+    // Kitchen's standard shift reads "Yes" for Jenny and Ajuma.
+    c.optLabel = (o) => (group === "kitchen" && o.code === "KITCHEN" && (name.startsWith("Jenny") || name.startsWith("Ajuma")) ? "Yes" : o.label);
+    const opt = c.opts?.find((o) => o.code === c.value);
+    c.label = c.dead ? c.dead.label : opt ? c.optLabel(opt) : shiftLabelForType(c.value);
+    return c;
+  }
+  // Colour = the role worked that day. Off (and anything that counts as off
+  // but isn't RO) stays uncoloured; RO is the only yellow on the grid.
+  function schedCellStyle(c) {
+    if (c.dead) return DEAD_CELL_STYLE;
+    if (schedPlain) {
+      if (c.value === "OFF") return c.opts ? undefined : OFF_CHIP_DARK;
+      return cutChipStyle(shiftLabelForType(c.value));
+    }
+    if (c.value === "OFF") return OFF_CELL_STYLE;
+    if (c.value === "RO" || labelHasTag(shiftLabelForType(c.value), "RO")) return CUT_CHIP_STYLE.ro;
+    return c.working ? roleChipStyle(c.role) : OFF_CELL_STYLE;
+  }
+  // The role's name under the shift: always for someone with more than one
+  // role, otherwise only when they're working outside their own.
+  function schedCellRoleLabel(c) {
+    if (!c.role) return null;
+    const outside = c.group === "management" ? c.role !== "Management" : !isPrimaryRole(c.name, c.role);
+    if (schedPlain) {
+      return outside
+        ? <div className="cross-role-label" style={{ color: ROLE_COLOR_MUTED[c.role] }}>{crossRoleLabelText(c.role)}</div>
+        : null;
+    }
+    if (!c.working || !(outside || (c.group === "foh" && c.roles.length > 1))) return null;
+    return <div className="cross-role-label" style={{ color: roleTextColor(c.role) }}>{roleName(c.role)}</div>;
+  }
+  function setSchedCell(c, code) {
+    if (c.group === "foh") setCellShift(c.name, c.weekday, code);
+    else setPlaceholderShift(c.group, c.idx, c.weekday, code);
+  }
+  function schedRoleSelect(c) {
+    if (c.roles.length < 2) return null;
     return (
-      <tr key={groupKey + personName + idx}>
-        {schedNameCell(personName, personName.startsWith("Jenny") ? `${personName} — Head Chef` : personName)}
-        {WEEKDAY_LABELS.map((w, wi) => {
-          const realWeekday = WEEKDAY_ORDER[wi];
-          const type = row[realWeekday] || "OFF";
-          const dead = deadShiftOption(type, opts, placeholderShiftLabel(groupKey, personName, type));
-          const value = dead || opts.some((o) => o.code === type) ? type : "OFF";
-          const workedRole = value === "OFF" ? null : roleForCell(value, GROUP_ROLE[groupKey]);
-          const blockLabel = value === "OFF" ? crossSectionBlock(personName, groupKey, realWeekday) : null;
-          if (blockLabel) {
-            return (
-              <td key={w} className="shift-cell">
-                <div className="cell-blocked" title={`Already scheduled in ${blockLabel}`}>—</div>
-              </td>
-            );
-          }
-          const timeOff = approvedOffFor(personName, realWeekday);
-          return (
-            <td key={w} className="shift-cell">
-              {timeOff && <span className="cell-timeoff-flag" title="Approved time off" />}
-              {dayOfFlag(personName, realWeekday)}
-              <select
-                className="cell-select shift-select"
-                value={value}
-                disabled={scheduleFrozen}
-                title={dead?.title}
-                style={dead ? DEAD_CELL_STYLE : value === "OFF" ? undefined : cutChipStyle(shiftLabelForType(value))}
-                onChange={(e) => setPlaceholderShift(groupKey, idx, realWeekday, e.target.value)}
-              >
-                {dead && <option value={dead.code}>{dead.label}</option>}
-                {pickableOptions(opts, value).map((o) => (
-                  <option key={o.code} value={o.code}>
-                    {groupKey === "kitchen" && o.code === "KITCHEN" && isYesPerson ? "Yes" : o.label}
-                  </option>
-                ))}
-              </select>
-              {workedRole && !isPrimaryRole(personName, workedRole) && (
-                <div className="cross-role-label" style={{ color: ROLE_COLOR_MUTED[workedRole] }}>
-                  {crossRoleLabelText(workedRole)}
-                </div>
-              )}
-            </td>
-          );
-        })}
+      <select
+        className="cell-select role-select"
+        value={c.cellRole}
+        disabled={scheduleFrozen}
+        onChange={(e) => setCellRole(c.name, c.weekday, e.target.value)}
+      >
+        {c.roles.map((r) => (
+          <option key={r} value={r}>{ROLE_SHORT[r] || r}</option>
+        ))}
+      </select>
+    );
+  }
+  function schedShiftControl(c) {
+    if (!c.opts) {
+      return (
+        <button className="shift-chip chip-btn" style={schedCellStyle(c)} onClick={() => toggleManagementCell(c.idx, c.weekday)}>
+          {c.label}
+        </button>
+      );
+    }
+    return (
+      <select
+        className="cell-select shift-select"
+        value={c.value}
+        disabled={scheduleFrozen}
+        title={c.dead?.title}
+        style={schedCellStyle(c)}
+        onChange={(e) => setSchedCell(c, e.target.value)}
+      >
+        {c.dead && <option value={c.dead.code}>{c.dead.label}</option>}
+        {pickableOptions(c.opts, c.value).map((o) => (
+          <option key={o.code} value={o.code}>{c.optLabel(o)}</option>
+        ))}
+      </select>
+    );
+  }
+  function schedCellTd(group, name, idx, weekday, key) {
+    const c = schedCell(group, name, idx, weekday);
+    if (c.blocked) {
+      return (
+        <td key={key} className="shift-cell">
+          <div className="cell-blocked" title={`Already scheduled in ${c.blocked}`}>—</div>
+        </td>
+      );
+    }
+    const stacked = group === "foh" || (group === "management" && c.opts);
+    const body = <>{schedRoleSelect(c)}{schedShiftControl(c)}{schedCellRoleLabel(c)}</>;
+    return (
+      <td key={key} className="shift-cell">
+        {c.timeOff && <span className="cell-timeoff-flag" title="Approved time off" />}
+        {dayOfFlag(name, weekday)}
+        {stacked ? <div className="cell-stack">{body}</div> : body}
+      </td>
+    );
+  }
+  function schedRow(group, name, idx, label = name) {
+    return (
+      <tr key={group + name + idx}>
+        {schedNameCell(name, label)}
+        {WEEKDAY_LABELS.map((w, wi) => schedCellTd(group, name, idx, WEEKDAY_ORDER[wi], w))}
       </tr>
+    );
+  }
+  const chefLabel = (name) => (name.startsWith("Jenny") ? `${name} — Head Chef` : name);
+  // The current sub-tab's sections and rows, in the order the grid shows them.
+  function schedSections() {
+    const rows = (group) => (groupRosters[group] || []).map((name, idx) => ({ group, name, idx }));
+    if (scheduleView === "foh") {
+      return fohRoleGroups.map((role) => ({ title: role, role, rows: fohRoster.filter((p) => p.role === role).map((p) => ({ group: "foh", name: p.name, idx: 0 })) }));
+    }
+    if (scheduleView === "bohkitchen") {
+      return [{ title: "Kitchen", role: "Kitchen", rows: rows("kitchen") }, { title: "Back of House", role: "BOH", rows: rows("boh") }];
+    }
+    return [{ title: "Management", role: "Management", rows: rows("management") }];
+  }
+  function schedDayCounts() {
+    const rows = schedSections().flatMap((sec) => sec.rows);
+    return WEEKDAY_ORDER.map((weekday) => countDay(rows.map((r) => schedCell(r.group, r.name, r.idx, weekday))));
+  }
+  const roleDot = (role) => <span className="role-dot" style={{ background: roleDotColor(role) }} aria-hidden="true" />;
+  function schedLegend() {
+    const roles = scheduleView === "foh" ? ["Servers", "Bar", "Busser/Runner", "Host", "Expo", "Training"]
+      : scheduleView === "management" ? ["Management", "Expo"] : ["Kitchen"];
+    return (
+      <div className="role-legend screen-only" role="list" aria-label="What the colors mean">
+        {roles.map((r) => (
+          <span role="listitem" key={r} className="role-legend-item"><i style={roleChipStyle(r)} />{r === "Management" ? "Floor manager" : r === "Kitchen" ? "Scheduled" : roleName(r)}</span>
+        ))}
+        {scheduleView !== "management" && <span role="listitem" className="role-legend-item"><i style={CUT_CHIP_STYLE.ro} />Requested off</span>}
+        <span role="listitem" className="role-legend-item"><i style={OFF_CELL_STYLE} />Off</span>
+      </div>
+    );
+  }
+  function schedDayBreakdown(d) {
+    return (
+      <>
+        {d.roles.map(({ role, n }) => <span className="onshift-role" key={role}>{roleDot(role)}{n} {countLabel(role, n)}</span>)}
+        {d.approvedOff > 0 && <span className="onshift-role onshift-off" title="Time off approved on the Rail (the cell has a dot). Not counted.">{d.approvedOff} approved off</span>}
+      </>
+    );
+  }
+  function schedWeekTotal(days) {
+    const wk = countWeek(days);
+    if (!wk.total) return <span className="onshift-role">No shifts yet</span>;
+    return wk.roles.map(({ role, n }) => <span className="onshift-role" key={role}>{roleDot(role)}{n} {roleName(role)} shift{n === 1 ? "" : "s"}</span>);
+  }
+  // Under the last section, lined up with the day columns.
+  function schedCountRows() {
+    const days = schedDayCounts();
+    return (
+      <tbody className="onshift screen-only">
+        <tr className="onshift-days">
+          <th scope="row">On shift</th>
+          {days.map((d, wi) => (
+            <td key={WEEKDAY_LABELS[wi]}>
+              <div className="onshift-box"><b>{d.total} staff</b>{schedDayBreakdown(d)}</div>
+            </td>
+          ))}
+        </tr>
+        <tr className="onshift-week">
+          <th scope="row">Week total</th>
+          <td colSpan={7}><div className="onshift-line">{schedWeekTotal(days)}</div></td>
+        </tr>
+      </tbody>
+    );
+  }
+  // Section heading: its colour and dot match the chips below it.
+  function schedSectionHead(title, role) {
+    return (
+      <tr><td className="role-header" colSpan={8} style={schedPlain ? undefined : { color: roleTextColor(role) }}>{title}</td></tr>
+    );
+  }
+
+  // Phone: the whole week on one screen. Each day is a chip with a short code;
+  // tapping it opens the same role and shift dropdowns the grid uses.
+  function schedPhoneWeek() {
+    const days = schedDayCounts();
+    return (
+      <>
+        <div className="sw-grid" role="table" aria-label="Week schedule">
+          <div className="sw-row sw-head" role="row">
+            <span role="columnheader" />
+            {WEEKDAY_LABELS.map((w, wi) => (
+              <span role="columnheader" key={w} className={activeWeek?.[wi]?.isToday ? "sw-today" : ""}>{w}<b>{activeWeek?.[wi]?.day}</b></span>
+            ))}
+          </div>
+          {schedSections().map((sec) => (
+            <React.Fragment key={sec.title}>
+              <div className="sw-section" style={{ color: roleTextColor(sec.role) }}>{sec.title}</div>
+              {sec.rows.map((r) => (
+                <div className="sw-row" role="row" key={r.group + r.name + r.idx}>
+                  <span className="sw-name" role="rowheader" title={schedNoteByName[r.name] || undefined}>
+                    {r.name}{schedNoteByName[r.name] && <i className="sw-flag" aria-label="has a scheduling note">⚑</i>}
+                  </span>
+                  {WEEKDAY_ORDER.map((weekday, wi) => {
+                    const c = schedCell(r.group, r.name, r.idx, weekday);
+                    const showRole = c.working && c.role !== sec.role;
+                    return (
+                      <span role="cell" className="sw-cell" key={weekday}>
+                        <button
+                          type="button"
+                          className={`sw-chip ${c.blocked ? "sw-blocked" : ""}`}
+                          style={c.blocked ? undefined : schedCellStyle(c)}
+                          onClick={() => setCellSheet({ ...r, weekday })}
+                          aria-label={`${r.name}, ${WEEKDAY_LABELS[wi]} ${activeWeek?.[wi]?.day ?? ""}: ${c.blocked ? `already scheduled in ${c.blocked}` : c.label}${c.working ? `, ${roleName(c.role)}` : ""}${c.timeOff ? ", approved time off" : ""}`}
+                        >
+                          {c.blocked ? "—" : c.dead ? "?" : shortShiftCode(c.label)}
+                          {showRole && <small>{roleShortName(c.role)}</small>}
+                        </button>
+                        {c.timeOff && <span className="cell-timeoff-flag" />}
+                        {dayOfFlag(r.name, weekday)}
+                      </span>
+                    );
+                  })}
+                </div>
+              ))}
+            </React.Fragment>
+          ))}
+        </div>
+        {schedLegend()}
+        <div className="sw-codes">
+          {scheduleView === "foh" ? "4F = 4pm first cut · 5S = second cut · 6C = close · – = off. " : "3C = 3pm to close · 9-5 = 9am to 5pm · – = off. "}
+          Tap a day to {scheduleFrozen ? "see it" : "change it"}.
+        </div>
+        <div className="sw-counts">
+          <div className="sw-counts-title">On shift</div>
+          {days.map((d, wi) => (
+            <div className="sw-count" key={WEEKDAY_LABELS[wi]}>
+              <span className="sw-count-day">{WEEKDAY_LABELS[wi]} {activeWeek?.[wi]?.day}</span>
+              <div className="onshift-line"><b>{d.total} staff</b>{schedDayBreakdown(d)}</div>
+            </div>
+          ))}
+          <div className="sw-count sw-count-week">
+            <span className="sw-count-day">Week</span>
+            <div className="onshift-line">{schedWeekTotal(days)}</div>
+          </div>
+        </div>
+      </>
+    );
+  }
+  function schedCellSheet() {
+    if (!cellSheet) return null;
+    const c = schedCell(cellSheet.group, cellSheet.name, cellSheet.idx, cellSheet.weekday);
+    const day = activeWeek?.find((d) => d.weekday === c.weekday);
+    const close = () => setCellSheet(null);
+    const dayOf = dayOfChangeFor(c.name, c.weekday);
+    const note = schedNoteByName[c.name];
+    return (
+      <DialogLayer className="day-popup-backdrop cell-sheet-backdrop" onClick={close}>
+        <div className="day-popup cell-sheet" role="dialog" aria-modal="true" aria-label={`${c.name}'s shift`} onClick={(e) => e.stopPropagation()}>
+          <div className="day-popup-head">
+            <div>
+              <div className="day-popup-date">{c.name}</div>
+              <div className="cell-sheet-day">{day ? day.date.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" }) : ""}</div>
+            </div>
+            <button className="day-popup-close" onClick={close} aria-label="Close"><X size={18} /></button>
+          </div>
+          {c.timeOff && <div className="cell-sheet-note"><span className="cell-timeoff-flag" /> Approved time off this day.</div>}
+          {dayOf && <div className="cell-sheet-note">{dayOf}</div>}
+          {note && <div className="cell-sheet-note">⚑ {note}</div>}
+          {scheduleFrozen && <div className="cell-sheet-note">{schedulePastWeek ? "This week is over, so it's view only." : "This section is locked for the week. Unlock it to make changes."}</div>}
+          {c.dead && <div className="cell-sheet-note">{c.dead.title}</div>}
+          {c.blocked ? (
+            <div className="cell-sheet-note">Already scheduled in {c.blocked} that day.</div>
+          ) : (
+            <div className={`cell-sheet-fields ${scheduleFrozen ? "schedule-locked" : ""}`}>
+              {c.roles.length > 1 && <label><span>Role</span>{schedRoleSelect(c)}</label>}
+              {c.opts ? <label><span>Shift</span>{schedShiftControl(c)}</label> : <div><span>Tap to switch Off / FM</span>{schedShiftControl(c)}</div>}
+            </div>
+          )}
+          <button type="button" className="publish-btn cell-sheet-done" onClick={close}>Done</button>
+        </div>
+      </DialogLayer>
     );
   }
   const holidaysThisWeek = weekStrip
@@ -5428,6 +5715,197 @@ export default function SchedulingHub({ session, onSignOut }) {
     setStaffDrafts((d) => ({ ...d, [s.id || s.name]: next }));
   }
 
+  // ---- Staff tab list -----------------------------------------------------
+  // Who shows where comes from the SAVED roles, so ticking a box doesn't move
+  // the person out from under the manager until it's saved.
+  const savedRolesOf = (s) => staffRolesMap[s.name] || (s.role ? [s.role] : []);
+  // Front of House has one group per role; the others list their people
+  // directly. Someone is in every group they're marked for.
+  function staffSections() {
+    const q = staffSearch.trim().toLowerCase();
+    const shown = staffList.filter((s) => !q || s.name.toLowerCase().includes(q));
+    const order = (list) => [...list.filter((s) => s.active !== false), ...list.filter((s) => s.active === false)];
+    const withRole = (role) => order(shown.filter((s) => savedRolesOf(s).includes(role)));
+    const inSection = (section, role) => order(shown.filter((s) => (s.section || "FOH") === section || savedRolesOf(s).includes(role)));
+    const fohGroups = [["Servers", "Servers"], ["Bar", "Bartenders"], ["Host", "Hosts"], ["Busser/Runner", "Bussers / Runners"], ["Expo", "Expo"], ["Training", "Training"]]
+      .map(([role, title]) => ({ key: `FOH/${role}`, role, title, people: withRole(role) }))
+      // Training only when somebody is in it; Expo always.
+      .filter((g) => g.role !== "Training" || g.people.length > 0);
+    const placed = new Set(fohGroups.flatMap((g) => g.people));
+    const loose = order(shown.filter((s) => (s.section || "FOH") === "FOH" && !placed.has(s)));
+    if (loose.length) fohGroups.push({ key: "FOH/none", role: null, title: "No role yet", people: loose });
+    return [
+      { key: "FOH", title: "Front of House", groups: fohGroups, people: [...new Set(fohGroups.flatMap((g) => g.people))] },
+      { key: "BOH", title: "Back of House", role: "BOH", people: inSection("BOH", "BOH") },
+      { key: "Kitchen", title: "Kitchen", role: "Kitchen", people: inSection("Kitchen", "Kitchen") },
+      { key: "Management", title: "Management", role: "Management", people: inSection("Management", "Management") },
+    ];
+  }
+  function staffGroupHead(key, title, people, { sub = false, role = null } = {}) {
+    const searching = !!staffSearch.trim();
+    const open = searching || !!staffOpen[key];
+    const active = people.filter((s) => s.active !== false).length;
+    const inactive = people.length - active;
+    return (
+      <button
+        type="button"
+        className={`staff-group-head ${sub ? "staff-group-sub" : ""}`}
+        aria-expanded={open}
+        disabled={searching}
+        onClick={() => toggleStaffGroup(key)}
+        style={sub && role ? { color: roleTextColor(role) } : undefined}
+      >
+        <ChevronRight size={15} className={`staff-section-caret ${open ? "open" : ""}`} />
+        {sub && role && roleDot(role)}
+        <span>{title}</span>
+        <span className="staff-group-count">{active}{inactive > 0 && <small> + {inactive} inactive</small>}</span>
+      </button>
+    );
+  }
+  function staffPerson(s, groupKey, groupRole) {
+    const d = staffDraftFor(s);
+    const saved = staffRolesMap[s.name] || [s.role];
+    const dirty = d.name !== s.name || d.active !== (s.active !== false) || JSON.stringify(d.roles) !== JSON.stringify(saved) || d.primary !== saved[0];
+    const personKey = `${groupKey}|${s.id || s.name}`;
+    const open = staffProfile === personKey;
+    const also = savedRolesOf(s).filter((r) => r !== groupRole).map((r) => (r === "Bar" ? "Bar" : roleName(r)));
+    return (
+      <div className={`staff-person ${open ? "staff-person-open" : ""} ${d.active ? "" : "staff-person-inactive"}`} key={personKey}>
+        <div className="staff-person-head">
+          <button
+            type="button"
+            className="staff-person-btn"
+            aria-expanded={open}
+            onClick={() => { setStaffProfile(open ? null : personKey); setStaffRolesEdit(false); }}
+          >
+            <span className="staff-person-name">{d.name}</span>
+            {dirty && <span className="staff-dirty-dot" title="Unsaved changes" />}
+            {!d.active && <span className="staff-person-tag">Inactive</span>}
+            {also.length > 0 && <span className="staff-person-also">also {also.join(", ")}</span>}
+          </button>
+          {deleteMode && (
+            <button type="button" className="staff-delete-btn btn-danger" title={`Delete ${s.name}`} onClick={() => setDeleteTarget(s)}>Delete</button>
+          )}
+        </div>
+        {open && (
+          <div className="staff-person-body">
+            <div className="staff-field">
+              <span className="staff-field-key">Roles</span>
+              <span className="staff-role-tags">
+                {d.roles.length === 0 && "None yet"}
+                {d.roles.map((r) => <span className="staff-role-tag" key={r} style={roleChipStyle(r)}>{roleName(r)}</span>)}
+              </span>
+            </div>
+            {staffRolesEdit && (
+              <div className="staff-roles-edit">
+                <label className="staff-field">
+                  <span className="staff-field-key">Name</span>
+                  <input className="staff-name-input" type="text" value={d.name} onChange={(e) => setStaffDraft(s, { name: e.target.value })} />
+                </label>
+                <div className="staff-role-checks">
+                  {(SECTION_ROLES[s.section || "FOH"] || []).map((r) => (
+                    <label key={r} className="staff-role-check">
+                      <input
+                        type="checkbox"
+                        checked={d.roles.includes(r)}
+                        onChange={(e) => setStaffDraft(s, { roles: e.target.checked ? [...d.roles, r] : d.roles.filter((x) => x !== r) })}
+                      />
+                      {r}
+                    </label>
+                  ))}
+                </div>
+              </div>
+            )}
+            <label className="staff-field">
+              <span className="staff-field-key">Primary role</span>
+              {d.roles.length > 1 ? (
+                <select className="cell-select staff-primary-select" value={d.primary} onChange={(e) => setStaffDraft(s, { primary: e.target.value })}>
+                  {d.roles.map((r) => <option key={r} value={r}>{roleName(r)}</option>)}
+                </select>
+              ) : <span>{d.primary ? roleName(d.primary) : "None yet"}</span>}
+            </label>
+            {/* Saves on its own (blur / Enter), apart from Save: the same
+                writer as the ⚑ editor on Set Schedule. */}
+            <label className="staff-field">
+              <span className="staff-field-key">Scheduling note</span>
+              <input
+                className="staff-note-input"
+                type="text"
+                maxLength={SCHED_NOTE_MAX}
+                placeholder="Add a note"
+                title="Shows as ⚑ beside their name on Set Schedule"
+                value={staffNoteDrafts[s.name] ?? (s.scheduling_note || "")}
+                onChange={(e) => setStaffNoteDrafts((m) => ({ ...m, [s.name]: e.target.value }))}
+                onBlur={(e) => {
+                  const v = e.target.value;
+                  setStaffNoteDrafts((m) => { const n = { ...m }; delete n[s.name]; return n; });
+                  saveSchedulingNote(s.name, v);
+                }}
+                onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+              />
+            </label>
+            <div className="staff-field">
+              <span className="staff-field-key">Email</span>
+              {s.personal_email
+                ? <button type="button" className="staff-profile-val" title="Tap to copy" onClick={() => copyText(s.personal_email)}>{s.personal_email}</button>
+                : <span className="staff-field-empty">None on file</span>}
+            </div>
+            <div className="staff-field">
+              <span className="staff-field-key">Phone</span>
+              {s.phone
+                ? <button type="button" className="staff-profile-val" title="Tap to copy" onClick={() => copyText(s.phone)}>{s.phone}</button>
+                : <span className="staff-field-empty">None on file</span>}
+            </div>
+            <div className="staff-field">
+              <span className="staff-field-key">Registered</span>
+              <span>{s.registered ? "Yes" : "Not yet"}</span>
+            </div>
+            <div className="staff-person-actions">
+              <button type="button" className="qr-btn" aria-expanded={staffRolesEdit} onClick={() => setStaffRolesEdit((v) => !v)}>{staffRolesEdit ? "Hide roles" : "Edit roles"}</button>
+              <button type="button" className="qr-btn" onClick={() => {
+                setEditingStaffId(s.id);
+                setEditingStaffEmail(s.personal_email || "");
+                setEditingStaffPhone(s.phone || "");
+              }}>Contact</button>
+              <label className="staff-switch">
+                <input type="checkbox" role="switch" checked={d.active} onChange={(e) => setStaffDraft(s, { active: e.target.checked })} />
+                <i aria-hidden="true" />Active
+              </label>
+              {dirty && <button type="button" className="publish-btn staff-save-btn" onClick={() => handleSaveStaff(s)}>Save</button>}
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+  function staffDirectory() {
+    const searching = !!staffSearch.trim();
+    const sections = staffSections().filter((sec) => !searching || sec.people.length > 0);
+    if (searching && !sections.length) return <div className="notes-empty">No one called “{staffSearch.trim()}”.</div>;
+    const people = (g) => (g.people.length ? g.people.map((s) => staffPerson(s, g.key, g.role)) : <div className="staff-group-empty">No one assigned yet</div>);
+    return (
+      <div className="staff-dir">
+        {sections.map((sec) => (
+          <div className="staff-group" key={sec.key}>
+            {staffGroupHead(sec.key, sec.title, sec.people)}
+            {(searching || staffOpen[sec.key]) && (
+              <div className="staff-group-body">
+                {sec.groups
+                  ? sec.groups.filter((g) => !searching || g.people.length > 0).map((g) => (
+                      <div key={g.key}>
+                        {staffGroupHead(g.key, g.title, g.people, { sub: true, role: g.role })}
+                        {(searching || staffOpen[g.key]) && <div className="staff-group-people">{people(g)}</div>}
+                      </div>
+                    ))
+                  : people(sec)}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    );
+  }
+
   async function handleSaveStaff(s) {
     const d = staffDraftFor(s);
     const name = d.name.trim();
@@ -5764,7 +6242,7 @@ export default function SchedulingHub({ session, onSignOut }) {
   );
 
   return (
-    <div className="hub">
+    <div className="hub" data-plain={schedPlain || undefined}>
       <style>{`
         @import url('https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=Manrope:wght@500;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
 
@@ -6333,7 +6811,7 @@ export default function SchedulingHub({ session, onSignOut }) {
         /* Day-of change (Tip Sheet add/remove, glance swap): top-LEFT so it never
            collides with the time-off dot. Hoverable, unlike that dot, because the
            tooltip is the whole explanation. */
-        .cell-dayof-flag { position: absolute; top: 2px; left: 2px; width: 8px; height: 8px; border-radius: 50%; background: #C98A3E; box-shadow: 0 0 0 2px rgba(201,138,62,0.3); cursor: help; z-index: 1; }
+        .cell-dayof-flag { position: absolute; top: 2px; left: 2px; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); cursor: help; z-index: 1; }
 
         /* ---- manager-on-shift banner (FOH) ---- */
         .fm-banner { display: flex; gap: 6px; align-items: stretch; margin: 2px 0 16px; flex-wrap: wrap; }
@@ -7263,7 +7741,7 @@ export default function SchedulingHub({ session, onSignOut }) {
            ================================================================== */
         :root {
           color-scheme: dark;
-          --page: #0b0907;
+          --page: #0d0e10;
           --bg: #0a0a0a; --surface: #111111; --inner: #171717; --border: #232323;
           --text: #f5f5f5; --muted: #a3a3a3; --dim: #525252;
           --accent: #d9a07a; --accent-soft: rgba(217,160,122,0.13);
@@ -7281,9 +7759,17 @@ export default function SchedulingHub({ session, onSignOut }) {
           --glass-bg: rgba(255,255,255,0.055); --glass-border: rgba(255,255,255,0.12);
           --glass-shadow: inset 0 1px 0 rgba(255,255,255,0.10), 0 10px 40px rgba(0,0,0,0.45);
           --glass-inner: rgba(255,255,255,0.04); --glass-inner-border: rgba(255,255,255,0.08);
-          /* blob3 was blue rgba(107,155,195,0.35) — read teal-blue on iPad;
-             deep sage now, a touch under the 0.40 asked for (iPad fixes). */
-          --blob1: rgba(217,160,122,0.40); --blob2: rgba(79,122,85,0.45); --blob3: rgba(52,110,78,0.36);
+          /* "Graphite" (2026-12-31): near-black grey with only a trace of the
+             copper and sage clouds. Light mode keeps its own below. */
+          --blob1: rgba(217,160,122,0.10); --blob2: rgba(120,130,140,0.10); --blob3: rgba(79,122,85,0.10);
+          /* Role colours, Set Schedule grid only (lib/roleColors.js).
+             --rc: outline and dots, --rcf: 30% fill, --rct: role name as text,
+             --rc-ink: shift text on a fill. */
+          --rc-ink: #ffffff;
+          --rc-server: #7fb4ee; --rc-bar: #c49be6; --rc-busser: #86cf9f; --rc-host: #f093b2; --rc-expo: #eda066; --rc-training: #b7b0d8;
+          --rcf-server: rgba(127,180,238,0.30); --rcf-bar: rgba(196,155,230,0.30); --rcf-busser: rgba(134,207,159,0.30);
+          --rcf-host: rgba(240,147,178,0.30); --rcf-expo: rgba(237,160,102,0.30); --rcf-training: rgba(183,176,216,0.30);
+          --rct-server: #7fb4ee; --rct-bar: #c49be6; --rct-busser: #86cf9f; --rct-host: #f093b2; --rct-expo: #eda066; --rct-training: #b7b0d8;
           --scrim: rgba(0,0,0,0.55);
           /* round 2: glass controls, glass modals, sage-glass buttons, CL chips */
           --control-bg: rgba(255,255,255,0.07); --control-border: rgba(255,255,255,0.16);
@@ -7314,6 +7800,10 @@ export default function SchedulingHub({ session, onSignOut }) {
           --glass-shadow: inset 0 1px 0 rgba(255,255,255,0.9), 0 10px 40px rgba(20,30,40,0.10);
           --glass-inner: rgba(255,255,255,0.42); --glass-inner-border: rgba(255,255,255,0.8);
           --blob1: rgba(217,160,122,0.25); --blob2: rgba(127,170,130,0.22); --blob3: rgba(150,190,225,0.22);
+          /* Same fills; ink text and deeper outlines so both stay readable. */
+          --rc-ink: #1c1917;
+          --rc-server: #1f5a96; --rc-bar: #6b3a9c; --rc-busser: #23633a; --rc-host: #9c2852; --rc-expo: #8a450f; --rc-training: #4f4a86;
+          --rct-server: #1f5a96; --rct-bar: #6b3a9c; --rct-busser: #23633a; --rct-host: #9c2852; --rct-expo: #8a450f; --rct-training: #4f4a86;
           --scrim: rgba(40,30,20,0.35);
           --control-bg: rgba(255,255,255,0.45); --control-border: rgba(28,25,23,0.18);
           --glass-modal: rgba(255,255,255,0.82);
@@ -7840,6 +8330,248 @@ export default function SchedulingHub({ session, onSignOut }) {
           .sched-pad.collapsed { width: auto; display: inline-block; }
           .sched-pad-tab { flex-direction: row; padding: 8px 12px; }
         }
+
+        /* ==================================================================
+           ROLE COLOURS, COUNTS (colors-and-mobile, 2026-12-31)
+           Screen only. .sched-live is on the grid except while the card is
+           being captured or printed (schedPlain).
+           ================================================================== */
+        .role-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 0 0 12px 2px; }
+        .role-legend-item { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--txt); white-space: nowrap; }
+        .role-legend-item i { display: inline-block; width: 20px; height: 13px; border-radius: 7px; border: 1px solid; box-sizing: border-box; }
+        .sched-live .cross-role-label { font-size: 10px; line-height: 1.15; }
+        /* Locked / past weeks: still not clickable, but the colours stay
+           readable (they were greyed out at 55%). */
+        .sched-live.schedule-locked .cell-select, .sched-live.schedule-locked .chip-btn { opacity: 0.85; filter: none; }
+        .role-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; }
+        .onshift th { font-family: 'Space Mono', monospace; font-size: 10px; letter-spacing: 1px; text-transform: uppercase; text-align: left; vertical-align: top; color: var(--txt2); padding: 18px 8px 6px 2px; }
+        .onshift td { vertical-align: top; padding: 12px 3px 6px; }
+        .onshift .onshift-week th, .onshift .onshift-week td { padding-top: 6px; vertical-align: middle; }
+        .onshift-box { display: flex; flex-direction: column; gap: 3px; min-height: 100%; box-sizing: border-box; padding: 8px 8px 9px; border-radius: 10px; background: var(--glass-inner); border: 1px solid var(--glass-inner-border); font-size: 11.5px; color: var(--txt); }
+        .onshift-box b, .onshift-line b { font-size: 13px; font-weight: 800; }
+        .onshift-role { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+        .onshift-off { color: var(--txt2); }
+        .onshift-line { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--txt); }
+        .onshift-week .onshift-line { padding: 8px 10px; border-radius: 10px; background: var(--glass-inner); border: 1px solid var(--glass-inner-border); }
+
+        .files-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; min-height: 260px; padding: 48px 24px; text-align: center; color: var(--txt2); font-size: 14px; }
+        .files-empty svg { color: var(--accent); }
+
+        /* ---- Staff tab ---- */
+        .staff-seg { display: flex; width: fit-content; max-width: 100%; gap: 3px; margin-bottom: 14px; padding: 3px; border-radius: 12px; background: var(--control-bg); border: 1px solid var(--control-border); box-sizing: border-box; }
+        .staff-seg button { flex: 1 1 auto; min-height: 36px; padding: 0 16px; border: 0; border-radius: 9px; background: none; color: var(--txt2); font-family: 'Manrope', sans-serif; font-size: 13px; font-weight: 700; white-space: nowrap; cursor: pointer; }
+        .staff-seg button:hover { color: var(--txt); }
+        .staff-seg button.on { background: var(--accent); color: var(--accent-ink); }
+        .staff-tools { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; max-width: 640px; }
+        .staff-tools .staff-search { flex: 1 1 auto; width: auto; min-width: 0; min-height: 42px; margin: 0; box-sizing: border-box; }
+        .staff-tools .qr-btn { display: inline-flex; align-items: center; gap: 5px; min-height: 42px; min-width: 46px; justify-content: center; white-space: nowrap; }
+        .staff-tools .tb-menu { left: auto; right: 0; }
+        .staff-tools .rs-q-menu-item { min-height: 42px; }
+        .rs-q-menu-item.rs-q-menu-danger { color: var(--danger-text); }
+        .staff-add-title { display: flex; align-items: center; justify-content: space-between; }
+        .staff-dir { max-width: 760px; }
+        .staff-group { border-bottom: 1px solid var(--line); }
+        .staff-group-head {
+          display: flex; align-items: center; gap: 9px; width: 100%; min-height: 46px; padding: 0 4px; background: none; border: 0; cursor: pointer; text-align: left;
+          font-family: 'Manrope', sans-serif; font-size: 15px; font-weight: 800; color: var(--txt);
+        }
+        .staff-group-head:disabled { cursor: default; }
+        .staff-group-head:not(:disabled):hover { background: var(--glass-inner); }
+        .staff-group-head:focus-visible, .staff-person-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 8px; }
+        .staff-group-sub { min-height: 42px; font-size: 14px; font-weight: 700; }
+        .staff-group-count { margin-left: auto; padding-right: 4px; font-size: 13px; font-weight: 700; color: var(--txt2); font-variant-numeric: tabular-nums; }
+        .staff-group-count small { font-size: 11.5px; font-weight: 500; }
+        .staff-group-body { padding: 0 0 10px 14px; }
+        .staff-group-people { padding: 0 0 8px 24px; }
+        .staff-group-empty { padding: 8px 4px 10px; font-size: 13px; color: var(--txt2); }
+        .staff-person + .staff-person { border-top: 1px solid var(--line-soft); }
+        .staff-person-head { display: flex; align-items: center; gap: 8px; }
+        .staff-person-btn { flex: 1 1 auto; min-width: 0; min-height: 42px; display: flex; align-items: center; flex-wrap: wrap; gap: 2px 9px; padding: 6px 4px; background: none; border: 0; cursor: pointer; text-align: left; font-family: 'Manrope', sans-serif; color: var(--txt); }
+        .staff-person-name { font-size: 14px; font-weight: 700; }
+        .staff-person-also { font-size: 12px; color: var(--txt2); }
+        .staff-person-tag { font-size: 11.5px; font-weight: 700; color: var(--txt2); border: 1px solid var(--line2); border-radius: 8px; padding: 1px 7px; }
+        /* Dimmed by ink, not opacity, so it can still be read. */
+        .staff-person-inactive .staff-person-name { color: var(--txt2); font-weight: 500; }
+        .staff-person-open { margin: 4px 0 8px; border: 1px solid var(--glass-inner-border); border-radius: 14px; background: var(--glass-inner); padding: 4px 10px 12px; }
+        .staff-person-body { display: flex; flex-direction: column; gap: 10px; padding: 4px; font-size: 13.5px; color: var(--txt); }
+        .staff-field { display: grid; grid-template-columns: 116px minmax(0, 1fr); align-items: center; gap: 10px; }
+        .staff-field-key { font-size: 12.5px; color: var(--txt2); }
+        .staff-field-empty { color: var(--txt2); }
+        .staff-field .staff-profile-val { justify-self: start; max-width: 100%; overflow-wrap: anywhere; text-align: left; }
+        .staff-field input, .staff-field .cell-select { width: 100%; max-width: 320px; min-height: 40px; box-sizing: border-box; }
+        .staff-role-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+        .staff-role-tag { padding: 2px 9px; border: 1px solid; border-radius: 10px; font-size: 12px; font-weight: 700; }
+        .staff-roles-edit { display: flex; flex-direction: column; gap: 12px; padding: 12px; border-radius: 12px; border: 1px solid var(--line); }
+        .staff-roles-edit .staff-role-checks { gap: 6px 16px; flex-wrap: wrap; }
+        .staff-roles-edit .staff-role-check { min-height: 32px; }
+        .staff-person-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin-top: 2px; }
+        .staff-person-actions > button { min-height: 40px; }
+        .staff-switch { position: relative; display: inline-flex; align-items: center; gap: 9px; min-height: 40px; margin-left: auto; font-size: 13px; font-weight: 700; cursor: pointer; }
+        .staff-switch input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+        .staff-switch i { position: relative; width: 42px; height: 24px; border-radius: 12px; border: 1px solid var(--txt2); background: var(--control-bg); box-sizing: border-box; }
+        .staff-switch i::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: var(--txt2); transition: transform 0.15s ease; }
+        .staff-switch input:checked + i { border-color: var(--ok); background: var(--ok-bg); }
+        .staff-switch input:checked + i::after { transform: translateX(18px); background: var(--ok-text); }
+        .staff-switch input:focus-visible + i { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+        /* The cell editor a phone opens: a sheet from the bottom of the screen. */
+        .day-popup-backdrop.cell-sheet-backdrop { align-items: flex-end; padding: 24px 0 0; }
+        .day-popup.cell-sheet {
+          width: 100%; max-width: 560px; box-sizing: border-box; border-radius: 20px 20px 0 0;
+          padding: 16px 18px max(18px, env(safe-area-inset-bottom)); max-height: 100%;
+        }
+        .cell-sheet .day-popup-date { font-size: 17px; }
+        .cell-sheet .day-popup-close { width: 44px; height: 44px; margin: -8px -10px -8px 0; }
+        .cell-sheet-day { color: var(--txt2); font-size: 13px; margin-top: 2px; }
+        .cell-sheet-note { position: relative; margin-top: 10px; padding: 9px 12px; border-radius: 10px; background: var(--glass-inner); border: 1px solid var(--glass-inner-border); color: var(--txt); font-size: 13px; line-height: 1.4; }
+        .cell-sheet-note .cell-timeoff-flag { position: static; display: inline-block; margin-right: 6px; }
+        .cell-sheet-fields { display: flex; flex-direction: column; gap: 12px; margin-top: 14px; }
+        .cell-sheet-fields > * > span { display: block; margin-bottom: 5px; font-size: 12.5px; font-weight: 700; color: var(--txt2); }
+        .cell-sheet-fields .cell-select, .cell-sheet-fields .shift-chip { width: 100%; min-height: 48px; padding: 8px 16px; border-radius: 14px; font-size: 16px; }
+        .cell-sheet-done { width: 100%; min-height: 46px; margin-top: 16px; font-size: 14px; }
+
+        /* ==================================================================
+           PHONES (colors-and-mobile, 2026-12-31): under 600px, down to the
+           344px outer screen of a Fold. Screen only. Two captures are taken
+           from the live page, so their cards must not feel these rules:
+           Tip Sheet rules hang off .tip-fit (gone during the PDF), and Set
+           Schedule rules off .hub:not([data-plain]).
+           ================================================================== */
+        @media screen and (max-width: 599px) {
+          .hub:not([data-plain]) { padding: 6px; gap: 8px; }
+          .hub-main { width: 100%; box-sizing: border-box; }
+          .hub-header { padding: 10px 12px; gap: 6px 12px; }
+          .hub-header-left { gap: 2px 12px; }
+          /* Nav: every tab as an icon, all on screen at once. */
+          .sidebar, .sidebar.sidebar-collapsed { padding: 6px 8px; }
+          .sidebar .sb-nav { overflow: visible; gap: 0; }
+          .sidebar .sb-item, .sidebar.sidebar-collapsed .sb-item { position: relative; flex: 1 1 0; min-width: 0; min-height: 42px; padding: 0; gap: 0; }
+          .sidebar .sb-item-active .sb-label { display: none; }
+          .sidebar .sb-badge, .sidebar.sidebar-collapsed .sb-badge { position: absolute; top: 2px; left: calc(50% + 4px); min-width: 16px; height: 16px; padding: 0 4px; font-size: 9.5px; }
+
+          /* Rail + Staff */
+          .staff-seg { width: 100%; }
+          .staff-seg button { padding: 0 6px; min-height: 40px; }
+          .staff-group-body { padding-left: 6px; }
+          .staff-group-people { padding-left: 14px; }
+          .staff-field { grid-template-columns: 96px minmax(0, 1fr); }
+          .staff-field input, .staff-field .cell-select { max-width: none; font-size: 16px; }
+          .nr-wrap, .cal-wrap { min-width: 0; }
+
+          /* Calendar */
+          .cal-head { flex-wrap: wrap; gap: 10px; }
+          .cal-head > div:first-child { flex: 1 1 100%; justify-content: space-between; }
+          .cal-head > div:first-child > span { color: var(--txt2) !important; min-width: 0 !important; text-align: center; }
+          .cal-head > div:last-child { flex: 1 1 100%; }
+          .cal-head .subtab-btn { flex: 1 1 0; min-height: 36px; }
+          .cal-grid { grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 3px; }
+          .cal-grid.multi-month { grid-template-columns: minmax(0, 1fr); gap: 24px; }
+          .cal-grid.multi-month .cal-month { grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 3px; min-width: 0; }
+          .cal-multi-scroll { overflow-x: visible; }
+          .cal-day, .cal-grid.multi-month .cal-day { min-width: 0; min-height: 58px; padding: 4px 3px 5px; overflow: hidden; }
+          .cal-weekday { font-size: 9.5px; letter-spacing: 0; }
+          .cal-holiday-label { font-size: 8.5px; line-height: 1.15; overflow-wrap: anywhere; }
+          .cal-off-chip { max-width: 100%; box-sizing: border-box; padding: 1px 3px; font-size: 8.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+          .cal-week-view .week-header { flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+          .cal-week-view .week-table { table-layout: fixed; }
+          .cal-week-view .week-table th { padding: 6px 0; letter-spacing: 0; }
+          .cal-week-view .week-table th:first-child { width: 19%; }
+          .cal-week-view .emp-name { padding: 6px 2px; font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; }
+          .cal-week-view .week-table td.shift-cell { padding: 4px 1px; }
+          .cal-week-view .shift-chip { box-sizing: border-box; padding: 6px 0; border-radius: 9px; font-size: 11px; }
+
+          /* Set Schedule */
+          .hub:not([data-plain]) .sched-wrap > .cal-card { width: 100%; box-sizing: border-box; padding: 12px 8px; overflow-x: visible; }
+          .hub:not([data-plain]) .sched-wrap .cal-legend { display: none; }
+          .hub:not([data-plain]) .sched-wrap .subtabs { gap: 6px; flex-wrap: nowrap; }
+          .hub:not([data-plain]) .sched-wrap .subtab-btn { flex: 1 1 auto; padding: 8px 4px; font-size: 11.5px; white-space: nowrap; }
+          .sched-wrap .print-header { position: relative; }
+          .sched-wrap .tb-menu-wrap { position: static; }
+          .sched-wrap .tb-menu { top: auto; left: 0; right: 0; margin-top: 40px; background: var(--surface); }
+          .sched-wrap .tb-menu .rs-q-menu-item { min-height: 44px; white-space: normal; }
+          .hub:not([data-plain]) .fm-banner { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 3px; margin-bottom: 14px; }
+          .hub:not([data-plain]) .fm-banner-label { grid-column: 1 / -1; }
+          .hub:not([data-plain]) .fm-chip { min-width: 0; padding: 4px 1px; }
+          .hub:not([data-plain]) .fm-chip-name { font-size: 10.5px; line-height: 1.2; white-space: normal; overflow-wrap: anywhere; }
+
+          .sw-grid { display: flex; flex-direction: column; gap: 3px; margin-bottom: 14px; }
+          .sw-row { display: grid; grid-template-columns: 54px repeat(7, minmax(0, 1fr)); gap: 3px; align-items: center; }
+          .sw-head { position: sticky; top: 0; z-index: 2; padding: 5px 0; font-size: 10px; text-align: center; color: var(--txt2); background: var(--glass-modal); border-radius: 8px; }
+          .sw-head b { display: block; font-size: 12.5px; color: var(--txt); }
+          .sw-head .sw-today, .sw-head .sw-today b { color: var(--accent); }
+          .sw-section { margin-top: 5px; font-family: 'Space Mono', monospace; font-size: 10.5px; font-weight: 700; letter-spacing: 1.5px; text-transform: uppercase; }
+          .sw-name { min-width: 0; font-size: 12px; font-weight: 700; color: var(--txt); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+          .sw-flag { margin-left: 2px; font-size: 9px; font-style: normal; color: var(--accent); }
+          .sw-cell { position: relative; min-width: 0; }
+          .sw-chip {
+            display: flex; flex-direction: column; align-items: center; justify-content: center; width: 100%; height: 34px; padding: 0; box-sizing: border-box;
+            border: 1px solid var(--line2); border-radius: 9px; background: transparent; color: var(--txt2);
+            font-family: 'Manrope', sans-serif; font-size: 13px; font-weight: 800; line-height: 1.1; cursor: pointer; overflow: hidden;
+          }
+          .sw-blocked { background: repeating-linear-gradient(45deg, var(--line), var(--line) 3px, transparent 3px, transparent 7px); }
+          .sw-chip small { font-size: 9px; font-weight: 700; }
+          .sw-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+          .sw-codes { margin: 0 2px 14px; font-size: 12px; line-height: 1.45; color: var(--txt2); }
+          .sw-counts { border-radius: 14px; padding: 12px; background: var(--glass-inner); border: 1px solid var(--glass-inner-border); }
+          .sw-counts-title { font-size: 14px; font-weight: 800; color: var(--txt); margin-bottom: 4px; }
+          .sw-count { display: grid; grid-template-columns: 50px minmax(0, 1fr); gap: 6px; padding: 8px 0; border-top: 1px solid var(--line); }
+          .sw-count-day { font-size: 12px; font-weight: 700; color: var(--txt2); padding-top: 1px; }
+          .sw-count .onshift-line { gap: 3px 10px; }
+
+          /* Tip Sheet: one card per person, laid out from the same table
+             cells in the same order. Nothing is added, moved or removed. */
+          .cal-card:has(> .tip-fit) { padding: 12px 10px; }
+          .tip-fit .week-header { flex-wrap: wrap; gap: 8px; }
+          .tip-fit .week-header .week-range { order: -1; flex: 1 1 100%; justify-content: center; }
+          .tip-fit .tip-inputs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+          .tip-fit .tip-top-row .tip-inputs { flex: 1 1 100%; }
+          .tip-fit .tip-field { min-width: 0; }
+          .tip-fit .tip-out-field { grid-column: 1 / -1; grid-row: 3; }
+          .tip-fit .tip-out-why { white-space: normal; }
+          .tip-fit .tip-field input { width: 100% !important; box-sizing: border-box; min-height: 40px; }
+          .tip-fit .point-reference { text-align: left; }
+          .tip-fit .tip-right-col > .footer-note { margin-top: 10px !important; }
+          .tip-fit .hero-stat { gap: 6px; }
+          .tip-fit .hero-item { min-width: 0; padding: 10px 7px; display: flex; flex-direction: column; justify-content: space-between; }
+          .tip-fit .hero-label { font-size: 9px; letter-spacing: 0; overflow-wrap: anywhere; }
+          .tip-fit .hero-value { font-size: 17px; letter-spacing: -0.5px; }
+          .tip-fit .week-table, .tip-fit .week-table tbody { display: block; }
+          .tip-fit .week-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+          .tip-fit .week-table tr {
+            display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px 6px; align-items: end;
+            margin-bottom: 8px; padding: 10px 12px; border-radius: 14px; background: var(--glass-inner); border: 1px solid var(--glass-inner-border);
+          }
+          .tip-fit .week-table td.shift-cell, .tip-fit .week-table td.tip-position { padding: 0; border: 0; text-align: left; font-size: 13.5px; }
+          .tip-fit .week-table td.tip-position { grid-column: 1 / 4; font-size: 11.5px; font-weight: 700; color: var(--accent); }
+          .tip-fit .week-table td:nth-child(2) { grid-column: 1 / 4; grid-row: 2; min-width: 0; }
+          .tip-fit .week-table .tip-name-display { font-size: 16px; }
+          .tip-fit .week-table .tip-name-input { width: 100%; box-sizing: border-box; }
+          .tip-fit .week-table .slot-remove-btn { width: 32px; height: 32px; margin: -6px 0; }
+          .tip-fit .week-table td:nth-child(9) { grid-column: 4 / 5; grid-row: 1 / 3; align-self: center; text-align: right; font-size: 16px; }
+          .tip-fit .week-table td:nth-child(3) { grid-column: 1; grid-row: 3; }
+          .tip-fit .week-table td:nth-child(4) { grid-column: 2; grid-row: 3; }
+          .tip-fit .week-table td:nth-child(5) { grid-column: 3; grid-row: 3; }
+          .tip-fit .week-table td:nth-child(6) { grid-column: 4; grid-row: 3; }
+          .tip-fit .week-table td:nth-child(7) { grid-column: 1 / 3; grid-row: 4; }
+          .tip-fit .week-table td:nth-child(8) { grid-column: 3 / 5; grid-row: 4; }
+          .tip-fit .week-table td:nth-child(n+3)::before { display: block; margin-bottom: 3px; font-size: 10.5px; font-weight: 600; color: var(--txt2); }
+          .tip-fit .week-table td:nth-child(3)::before { content: "Time in"; }
+          .tip-fit .week-table td:nth-child(4)::before { content: "Time out"; }
+          .tip-fit .week-table td:nth-child(5)::before { content: "Hrs"; }
+          .tip-fit .week-table td:nth-child(6)::before { content: "Pts"; }
+          .tip-fit .week-table td:nth-child(7)::before { content: "Amt by pt"; }
+          .tip-fit .week-table td:nth-child(8)::before { content: "Bar share"; }
+          .tip-fit .week-table td:nth-child(9)::before { content: "Final tip"; }
+          .tip-fit .week-table td:empty { display: none; }
+          .tip-fit .week-table .tip-time-input { width: 100%; box-sizing: border-box; font-size: 13.5px; }
+          .tip-fit .week-table .tip-table-input { width: 100%; box-sizing: border-box; min-height: 40px; }
+          /* A slot nobody is on: just its name, no empty boxes. */
+          .tip-fit .week-table tr:has(> td:nth-child(6) > .slot-empty) td:nth-child(n+3) { display: none; }
+          .tip-fit .check-box { width: 100%; box-sizing: border-box; }
+          .tip-fit .tip-staff-actions > button { flex: 1 1 auto; min-height: 40px; }
+          .tip-fit .tip-actions > button { flex: 1 1 40%; justify-content: center; min-height: 42px; }
+          .tip-fit .tip-actions .save-status { flex: 1 1 100%; }
+        }
       `}</style>
 
       {/* Liquid Glass backdrop: three soft colour blobs, fixed behind every
@@ -7920,6 +8652,11 @@ export default function SchedulingHub({ session, onSignOut }) {
                   rel="noopener"
                   title="Sign into the scheduling Gmail account and grant access again"
                 >Reconnect</a>
+              )}
+              {tab === "staff" && (
+                <button type="button" className="qr-btn" onClick={checkGmailNow} disabled={gmailChecking || !session?.access_token} title="Check for new registration emails from the inbox">
+                  {gmailChecking ? "Checking…" : "Check now"}
+                </button>
               )}
               </>
             );
@@ -8548,7 +9285,7 @@ export default function SchedulingHub({ session, onSignOut }) {
       {tab === "calendar" && calView === "month" && (
         <div className="cal-wrap" key="month">
           <div className="cal-card">
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 16, paddingBottom: 12, borderBottom: "1px solid #e4e4e4" }}>
+            <div className="cal-head" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 16, paddingBottom: 12, borderBottom: "1px solid #e4e4e4" }}>
               <div style={{ display: "flex", gap: 8 }}>
                 <button className="back-btn" onClick={() => setCalDate((d) => new Date(d.getFullYear(), d.getMonth() - (calMonthView === 1 ? 1 : 3), 1))}><ChevronLeft size={14} /> Prev</button>
                 <span style={{ fontFamily: "'Space Mono', monospace", fontSize: 12, color: "#6b6355", alignSelf: "center", minWidth: 150 }}>
@@ -8852,7 +9589,7 @@ export default function SchedulingHub({ session, onSignOut }) {
                                 <span className="cal-week-off" aria-label="Off">·</span>
                               ) : (
                                 <span className="shift-chip" style={chipStyle}>
-                                  {meta.label}
+                                  {isPhone ? shortShiftCode(shiftLabelForType(shift.type)) : meta.label}
                                   {shift.swap && <span className="swap-ribbon">SWAP</span>}
                                 </span>
                               )}
@@ -9117,7 +9854,9 @@ export default function SchedulingHub({ session, onSignOut }) {
                   })}
                 </div>
 
-                <table className={`week-table ${scheduleFrozen ? "schedule-locked" : ""}`}>
+                {!schedPlain && !isPhone && schedLegend()}
+                {isPhone && !schedPlain ? schedPhoneWeek() : (
+                <table className={`week-table ${scheduleFrozen ? "schedule-locked" : ""} ${schedPlain ? "" : "sched-live"}`}>
                   <thead>
                     <tr>
                       <th></th>
@@ -9132,72 +9871,16 @@ export default function SchedulingHub({ session, onSignOut }) {
                     </tr>
                   </thead>
                   <tbody>
-                    {fohRoleGroups.map((role) => (
-                      <React.Fragment key={role}>
-                        <tr>
-                          <td className="role-header" colSpan={8}>{role}</td>
-                        </tr>
-                        {fohRoster.filter((p) => p.role === role).map((p) => {
-                          const personRoles = staffRolesMap[p.name] || [p.role];
-                          return (
-                            <tr key={p.name}>
-                              {schedNameCell(p.name)}
-                              {WEEKDAY_LABELS.map((w, wi) => {
-                                const weekday = WEEKDAY_ORDER[wi];
-                                const code = (activePatterns[p.name] || ALL_OFF_WEEK)[weekday];
-                                const selKey = `${p.name}|${weekday}`;
-                                const cellRole = cellRoleSel[selKey] || roleFromCode(code) || personRoles[0];
-                                const opts = roleOptions[cellRole] || [{ code: "OFF", label: "Off" }];
-                                const dead = deadShiftOption(code, opts, sheetShiftLabel(code));
-                                const value = dead || opts.some((o) => o.code === code) ? code : "OFF";
-                                const workedRole = value === "OFF" ? null : roleForCell(value, cellRole);
-                                const timeOff = approvedOffFor(p.name, weekday);
-                                return (
-                                  <td key={w} className="shift-cell">
-                                    {timeOff && <span className="cell-timeoff-flag" title="Approved time off" />}
-                                    {dayOfFlag(p.name, weekday)}
-                                    <div className="cell-stack">
-                                      {personRoles.length > 1 && (
-                                        <select
-                                          className="cell-select role-select"
-                                          value={cellRole}
-                                          disabled={scheduleFrozen}
-                                          onChange={(e) => setCellRole(p.name, weekday, e.target.value)}
-                                        >
-                                          {personRoles.map((r) => (
-                                            <option key={r} value={r}>{ROLE_SHORT[r] || r}</option>
-                                          ))}
-                                        </select>
-                                      )}
-                                      <select
-                                        className="cell-select shift-select"
-                                        value={value}
-                                        disabled={scheduleFrozen}
-                                        title={dead?.title}
-                                        style={dead ? DEAD_CELL_STYLE : value === "OFF" ? undefined : cutChipStyle(shiftLabelForType(value))}
-                                        onChange={(e) => setCellShift(p.name, weekday, e.target.value)}
-                                      >
-                                        {dead && <option value={dead.code}>{dead.label}</option>}
-                                        {pickableOptions(opts, value).map((o) => (
-                                          <option key={o.code} value={o.code}>{o.label}</option>
-                                        ))}
-                                      </select>
-                                      {workedRole && !isPrimaryRole(p.name, workedRole) && (
-                                        <div className="cross-role-label" style={{ color: ROLE_COLOR_MUTED[workedRole] }}>
-                                          {crossRoleLabelText(workedRole)}
-                                        </div>
-                                      )}
-                                    </div>
-                                  </td>
-                                );
-                              })}
-                            </tr>
-                          );
-                        })}
+                    {schedSections().map((sec) => (
+                      <React.Fragment key={sec.title}>
+                        {schedSectionHead(sec.title, sec.role)}
+                        {sec.rows.map((r) => schedRow(r.group, r.name, r.idx))}
                       </React.Fragment>
                     ))}
                   </tbody>
+                  {!schedPlain && schedCountRows()}
                 </table>
+                )}
                 <div className="template-note">Requests off, swaps, and coverage gaps approved on the Rail still override this automatically — this only sets the default. Exact cut times (1st/2nd cut) are a live call each night based on how busy it is, not something fixed here. Who can work which role is managed on the Staff tab.</div>
               </>
             )}
@@ -9210,7 +9893,9 @@ export default function SchedulingHub({ session, onSignOut }) {
                     Pick a shift from each cell's dropdown. ("3p – Close" shows as "Yes" for Jenny &amp; Ajuma.) Freddy works both — scheduling one section blocks the other that day.
                   </span>
                 </div>
-                <table className={`week-table ${scheduleFrozen ? "schedule-locked" : ""}`}>
+                {!schedPlain && !isPhone && schedLegend()}
+                {isPhone && !schedPlain ? schedPhoneWeek() : (
+                <table className={`week-table ${scheduleFrozen ? "schedule-locked" : ""} ${schedPlain ? "" : "sched-live"}`}>
                   <thead>
                     <tr>
                       <th></th>
@@ -9225,13 +9910,15 @@ export default function SchedulingHub({ session, onSignOut }) {
                     </tr>
                   </thead>
                   <tbody>
-                    <tr><td className="role-header" colSpan={8}>Kitchen</td></tr>
-                    {(groupRosters.kitchen || []).map((name, idx) => renderGroupRow("kitchen", name, idx))}
+                    {schedSectionHead("Kitchen", "Kitchen")}
+                    {(groupRosters.kitchen || []).map((name, idx) => schedRow("kitchen", name, idx, chefLabel(name)))}
                     <tr><td className="section-divider" colSpan={8}></td></tr>
-                    <tr><td className="role-header" colSpan={8}>Back of House</td></tr>
-                    {(groupRosters.boh || []).map((name, idx) => renderGroupRow("boh", name, idx))}
+                    {schedSectionHead("Back of House", "BOH")}
+                    {(groupRosters.boh || []).map((name, idx) => schedRow("boh", name, idx, chefLabel(name)))}
                   </tbody>
+                  {!schedPlain && schedCountRows()}
                 </table>
+                )}
                 <div className="template-note">Shift wording is configurable data (role_shift_options). Freddy appears in both sections; a blocked cell (—) means he's already scheduled in the other section that day.</div>
               </>
             )}
@@ -9242,7 +9929,9 @@ export default function SchedulingHub({ session, onSignOut }) {
                   <span className="legend-item">Management</span>
                   <span className="legend-item" style={{ marginLeft: "auto" }}>Click a cell to toggle: Off ↔ FM (Floor Manager) · managers with the Expo role pick from a dropdown</span>
                 </div>
-                <table className={`week-table ${scheduleFrozen ? "schedule-locked" : ""}`}>
+                {!schedPlain && !isPhone && schedLegend()}
+                {isPhone && !schedPlain ? schedPhoneWeek() : (
+                <table className={`week-table ${scheduleFrozen ? "schedule-locked" : ""} ${schedPlain ? "" : "sched-live"}`}>
                   <thead>
                     <tr>
                       <th></th>
@@ -9257,89 +9946,16 @@ export default function SchedulingHub({ session, onSignOut }) {
                     </tr>
                   </thead>
                   <tbody>
-                    {(groupRosters.management || []).map((personName, idx) => {
-                      const row = activePlaceholders.management?.[idx] || ALL_OFF_WEEK;
-                      // Managers given the Expo role on the Staff tab get a
-                      // dropdown (Off / FM / Expo shifts) instead of the toggle.
-                      const canExpo = (staffRolesMap[personName] || []).includes("Expo");
-                      const mgmtOpts = canExpo
-                        ? [
-                            ...(roleOptions.Management || [{ code: "OFF", label: "Off" }, { code: "FM", label: "FM" }]),
-                            ...(roleOptions.Expo || []).filter((o) => o.code !== "OFF"),
-                          ]
-                        : null;
-                      return (
-                        <tr key={personName + idx}>
-                          {schedNameCell(personName)}
-                          {WEEKDAY_LABELS.map((w, wi) => {
-                            const realWeekday = WEEKDAY_ORDER[wi];
-                            const type = row[realWeekday] || "OFF";
-                            const meta = SHIFT_META[type] || SHIFT_META.OFF;
-                            const blockLabel = type === "OFF" ? crossSectionBlock(personName, "management", realWeekday) : null;
-                            if (blockLabel) {
-                              return (
-                                <td key={w} className="shift-cell">
-                                  <div className="cell-blocked" title={`Already scheduled in ${blockLabel}`}>—</div>
-                                </td>
-                              );
-                            }
-                            const mgmtTimeOff = approvedOffFor(personName, realWeekday);
-                            if (mgmtOpts) {
-                              const dead = deadShiftOption(type, mgmtOpts, placeholderShiftLabel("management", personName, type));
-                              const value = dead || mgmtOpts.some((o) => o.code === type) ? type : "OFF";
-                              const workedRole = value === "OFF" ? null : roleForCell(value, "Management");
-                              return (
-                                <td key={w} className="shift-cell">
-                                  {mgmtTimeOff && <span className="cell-timeoff-flag" title="Approved time off" />}
-                                  {dayOfFlag(personName, realWeekday)}
-                                  <div className="cell-stack">
-                                    <select
-                                      className="cell-select shift-select"
-                                      value={value}
-                                      disabled={scheduleFrozen}
-                                      title={dead?.title}
-                                      style={dead ? DEAD_CELL_STYLE : value === "OFF" ? undefined : cutChipStyle(shiftLabelForType(value))}
-                                      onChange={(e) => setPlaceholderShift("management", idx, realWeekday, e.target.value)}
-                                    >
-                                      {dead && <option value={dead.code}>{dead.label}</option>}
-                                      {pickableOptions(mgmtOpts, value).map((o) => (
-                                        <option key={o.code} value={o.code}>{o.label}</option>
-                                      ))}
-                                    </select>
-                                    {workedRole && workedRole !== "Management" && (
-                                      <div className="cross-role-label" style={{ color: ROLE_COLOR_MUTED[workedRole] }}>
-                                        {crossRoleLabelText(workedRole)}
-                                      </div>
-                                    )}
-                                  </div>
-                                </td>
-                              );
-                            }
-                            // An Expo day left over after the Expo role was
-                            // removed still reads as Expo (and toggles to Off).
-                            const cellRole = type === "OFF" ? null : roleForCell(type, "Management");
-                            return (
-                              <td key={w} className="shift-cell">
-                                {mgmtTimeOff && <span className="cell-timeoff-flag" title="Approved time off" />}
-                                {dayOfFlag(personName, realWeekday)}
-                                <button
-                                  className="shift-chip chip-btn"
-                                  style={type === "OFF" ? OFF_CHIP_DARK : cutChipStyle(shiftLabelForType(type))}
-                                  onClick={() => toggleManagementCell(idx, realWeekday)}
-                                >
-                                  {SHIFT_META[type] ? meta.label : shiftLabelForType(type)}
-                                </button>
-                              </td>
-                            );
-                          })}
-                        </tr>
-                      );
-                    })}
+                    {(groupRosters.management || []).map((name, idx) => schedRow("management", name, idx))}
                   </tbody>
+                  {!schedPlain && schedCountRows()}
                 </table>
+                )}
               </>
             )}
           </div>
+
+          {isPhone && schedCellSheet()}
 
           {/* Standing notes pad. Absolutely positioned in the margin to the
               right of the card, outside scheduleCardRef — the card (and so the
@@ -9898,33 +10514,69 @@ export default function SchedulingHub({ session, onSignOut }) {
               </div>
             )}
 
-            <div className="subtabs">
-              <button className={`subtab-btn ${staffView === "roles" ? "active" : ""}`} onClick={() => setStaffView("roles")}>Staff &amp; Roles</button>
-              <button className={`subtab-btn ${staffView === "shifts" ? "active" : ""}`} onClick={() => setStaffView("shifts")}>Manage Shifts</button>
-              <button className={`subtab-btn ${staffView === "duties" ? "active" : ""}`} onClick={() => setStaffView("duties")}>Responsibilities &amp; Duties</button>
+            <div className="staff-seg" role="group" aria-label="Staff pages">
+              {[["roles", "Staff & Roles"], ["shifts", "Shifts"], ["duties", "Duties"]].map(([k, label]) => (
+                <button type="button" key={k} className={staffView === k ? "on" : ""} aria-pressed={staffView === k} onClick={() => setStaffView(k)}>{label}</button>
+              ))}
             </div>
 
             {staffView === "roles" && (
             <>
-            <div className="qr-row">
-              <span className="qr-row-label">QR codes:</span>
-              {/* Round 3: only Request Off and Register show here; the other
-                  codes still exist, print and work — see STAFF_QR_ON_SCREEN. */}
-              {STAFF_QR_ON_SCREEN.map((k) => QR_CODES.find((q) => q.key === k)).filter(Boolean).map((q) => (
-                <button key={q.key} className="qr-btn" onClick={() => setQrModal(q.key)}>{q.label}</button>
-              ))}
-              <button className="qr-btn qr-print-btn" disabled={qrPrinting} onClick={handlePrintQR}>
-                <Printer size={12} /> {qrPrinting ? "Preparing…" : "Print QR Codes"}
-              </button>
-              <button
-                className="qr-btn"
-                onClick={checkGmailNow}
-                disabled={gmailChecking || !session?.access_token}
-                title="Check for new registration emails from the inbox"
-              >
-                {gmailChecking ? "Checking…" : "Check now"}
-              </button>
+            <div className="staff-tools">
+              <input
+                className="notes-input staff-search"
+                type="search"
+                placeholder="Search by name"
+                aria-label="Search staff by name"
+                value={staffSearch}
+                onChange={(e) => setStaffSearch(e.target.value)}
+              />
+              <div className="tb-menu-wrap">
+                <button type="button" className="qr-btn" aria-haspopup="menu" aria-expanded={staffMenu === "qr"} title="QR codes" onClick={() => setStaffMenu((m) => (m === "qr" ? null : "qr"))}>
+                  QR <ChevronDown size={12} />
+                </button>
+                {staffMenu === "qr" && (
+                  <>
+                    <MenuScrim onClose={() => setStaffMenu(null)} />
+                    <div className="rs-q-menu tb-menu" role="menu">
+                      {/* Only Request Off and Register open on screen; the sheet prints every code. */}
+                      {STAFF_QR_ON_SCREEN.map((k) => QR_CODES.find((q) => q.key === k)).filter(Boolean).map((q) => (
+                        <button type="button" role="menuitem" className="rs-q-menu-item" key={q.key} onClick={() => { setStaffMenu(null); setQrModal(q.key); }}>
+                          {q.key === "register" ? "Register (new hire)" : "Request Off"}
+                        </button>
+                      ))}
+                      <button type="button" role="menuitem" className="rs-q-menu-item" disabled={qrPrinting} onClick={() => { setStaffMenu(null); handlePrintQR(); }}>
+                        <Printer size={13} /> {qrPrinting ? "Preparing…" : "Print QR sheet"}
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+              <div className="tb-menu-wrap">
+                <button type="button" className="qr-btn" aria-haspopup="menu" aria-expanded={staffMenu === "more"} aria-label="More staff actions" title="More" onClick={() => setStaffMenu((m) => (m === "more" ? null : "more"))}>•••</button>
+                {staffMenu === "more" && (
+                  <>
+                    <MenuScrim onClose={() => setStaffMenu(null)} />
+                    <div className="rs-q-menu tb-menu" role="menu">
+                      <button type="button" role="menuitem" className="rs-q-menu-item" onClick={() => { setStaffMenu(null); setAddStaffOpen(true); }}>
+                        <UserPlus size={13} /> Add staff
+                      </button>
+                      <button type="button" role="menuitem" className="rs-q-menu-item rs-q-menu-danger" onClick={() => { setStaffMenu(null); setDeleteMode((v) => !v); }}>
+                        <X size={13} /> {deleteMode ? "Turn off delete" : "Enable delete"}
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
             </div>
+            {/* Two-step delete: the per-person Delete buttons stay hidden until
+                this is armed, and the confirm dialog still runs after that. */}
+            {deleteMode && (
+              <div className="staff-delete-arm">
+                <span className="staff-delete-arm-note">Delete buttons are showing. You'll still be asked to confirm.</span>
+                <button type="button" className="qr-btn" onClick={() => setDeleteMode(false)}>Cancel</button>
+              </div>
+            )}
 
             {infoUpdates.length > 0 && (
               <div className="info-updates">
@@ -9952,23 +10604,13 @@ export default function SchedulingHub({ session, onSignOut }) {
               </div>
             )}
 
-            {/* Round 3: the add box is folded behind a button and folds back
-                after a successful add (handleAddStaff). Same fields, same
-                handler. */}
-            <div className="staff-add-toggle-row">
-              <button
-                type="button"
-                className="qr-btn staff-add-toggle"
-                aria-expanded={addStaffOpen}
-                onClick={() => setAddStaffOpen((v) => !v)}
-                title="Add a staff member"
-              >
-                <UserPlus size={14} /> Add staff
-              </button>
-            </div>
+            {/* Opened from the ••• menu; folds back after a successful add
+                (handleAddStaff). */}
             {addStaffOpen && (
             <div className="staff-add">
-              <div className="staff-add-title">Add a staff member</div>
+              <div className="staff-add-title">Add a staff member
+                <button type="button" className="day-popup-close" aria-label="Close" onClick={() => setAddStaffOpen(false)}><X size={15} /></button>
+              </div>
               <div className="staff-add-row">
                 <input
                   className="staff-name-input"
@@ -10014,180 +10656,7 @@ export default function SchedulingHub({ session, onSignOut }) {
             </div>
             )}
 
-            {/* Two-step delete (brief item 6): the per-row Delete buttons stay
-                hidden until this is armed, so a stray click can't start a
-                deletion. The confirm dialog still runs after that. */}
-            <div className="staff-delete-arm">
-              <button
-                className={`qr-btn btn-danger ${deleteMode ? "staff-delete-arm-on" : ""}`}
-                onClick={() => setDeleteMode((v) => !v)}
-                title={deleteMode ? "Hide the delete buttons" : "Show a Delete button on each staff row"}
-              >
-                {deleteMode ? "Cancel" : "Enable Delete"}
-              </button>
-              {deleteMode && (
-                <span className="staff-delete-arm-note">Delete buttons are showing — you'll still be asked to confirm.</span>
-              )}
-            </div>
-
-            {SECTIONS.map((section) => {
-              const members = staffList.filter((s) => (s.section || "FOH") === section);
-              if (members.length === 0) return null;
-              return (
-                <React.Fragment key={section}>
-                  {/* Round 3: each section folds from its heading; the open
-                      state is remembered per section. */}
-                  <button
-                    type="button"
-                    className="staff-section-head"
-                    aria-expanded={staffSectionIsOpen(section)}
-                    onClick={() => toggleStaffSection(section)}
-                  >
-                    <ChevronRight size={13} className={`staff-section-caret ${staffSectionIsOpen(section) ? "open" : ""}`} />
-                    {section}
-                    <span className="nr-count">{members.length}</span>
-                  </button>
-                  {staffSectionIsOpen(section) && members.map((s) => {
-                    const d = staffDraftFor(s);
-                    const dirty =
-                      d.name !== s.name ||
-                      d.active !== (s.active !== false) ||
-                      JSON.stringify(d.roles) !== JSON.stringify(staffRolesMap[s.name] || [s.role]) ||
-                      d.primary !== (staffRolesMap[s.name] || [s.role])[0];
-                    // Keyed like the row itself (id, or the name before the DB
-                    // assigns one) so a row with no id yet never reads as open.
-                    const rowKey = s.id || s.name;
-                    const open = staffProfile === rowKey;
-                    return (
-                      <React.Fragment key={s.id || s.name}>
-                      {/* Round 3: closed, a row is the status dot and the name;
-                          tapping the name opens the full row (same fields,
-                          same handlers) plus the contact panel below it. */}
-                      {!open && (
-                        <div className={`staff-row staff-row-compact ${d.active ? "" : "staff-row-inactive"}`}>
-                          <button
-                            className={`staff-reg-dot ${s.registered ? "reg-yes" : "reg-no"}`}
-                            title={s.registered ? "Registered — view details" : "Not yet registered — view details"}
-                            onClick={() => setStaffProfile(rowKey)}
-                          />
-                          <button type="button" className="staff-name-btn" aria-expanded={false} onClick={() => setStaffProfile(rowKey)} title="Open details">
-                            {d.name}
-                            {dirty && <span className="staff-dirty-dot" title="Unsaved changes — open to save" />}
-                          </button>
-                          {deleteMode && (
-                            <button className="staff-delete-btn btn-danger" title={`Delete ${s.name}`} onClick={() => setDeleteTarget(s)}>Delete</button>
-                          )}
-                        </div>
-                      )}
-                      {open && (
-                      <div className={`staff-row staff-row-open ${d.active ? "" : "staff-row-inactive"}`}>
-                        <button
-                          className={`staff-reg-dot ${s.registered ? "reg-yes" : "reg-no"}`}
-                          title={s.registered ? "Registered — close details" : "Not yet registered — close details"}
-                          onClick={() => setStaffProfile(null)}
-                        />
-                        <button type="button" className="staff-name-btn staff-name-btn-open" aria-expanded onClick={() => setStaffProfile(null)} title="Close details">
-                          <ChevronDown size={13} />
-                        </button>
-                        <input
-                          className="staff-name-input"
-                          type="text"
-                          value={d.name}
-                          onChange={(e) => setStaffDraft(s, { name: e.target.value })}
-                        />
-                        {/* Saves on its own (blur / Enter), apart from the row's
-                            Save — same writer as the ⚑ editor on Set Schedule. */}
-                        <input
-                          className="staff-note-input"
-                          type="text"
-                          maxLength={SCHED_NOTE_MAX}
-                          placeholder="Scheduling note"
-                          title="Scheduling note — shows as ⚑ beside their name on Set Schedule"
-                          value={staffNoteDrafts[s.name] ?? (s.scheduling_note || "")}
-                          onChange={(e) => setStaffNoteDrafts((d) => ({ ...d, [s.name]: e.target.value }))}
-                          onBlur={(e) => {
-                            const v = e.target.value;
-                            setStaffNoteDrafts((d) => { const n = { ...d }; delete n[s.name]; return n; });
-                            saveSchedulingNote(s.name, v);
-                          }}
-                          onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
-                        />
-                        <div className="staff-role-checks">
-                          {SECTION_ROLES[section].map((r) => (
-                            <label key={r} className="staff-role-check">
-                              <input
-                                type="checkbox"
-                                checked={d.roles.includes(r)}
-                                onChange={(e) =>
-                                  setStaffDraft(s, { roles: e.target.checked ? [...d.roles, r] : d.roles.filter((x) => x !== r) })
-                                }
-                              />
-                              {r}
-                            </label>
-                          ))}
-                        </div>
-                        {d.roles.length > 1 && (
-                          <select
-                            className="cell-select staff-primary-select"
-                            value={d.primary}
-                            onChange={(e) => setStaffDraft(s, { primary: e.target.value })}
-                            title="Primary / default role"
-                          >
-                            {d.roles.map((r) => <option key={r} value={r}>Primary: {r}</option>)}
-                          </select>
-                        )}
-                        <label className="staff-role-check staff-active-check">
-                          <input type="checkbox" checked={d.active} onChange={(e) => setStaffDraft(s, { active: e.target.checked })} />
-                          Active
-                        </label>
-                        {dirty && (
-                          <button className="publish-btn staff-save-btn" onClick={() => handleSaveStaff(s)}>Save</button>
-                        )}
-                        {deleteMode && (
-                          <button className="staff-delete-btn btn-danger" title={`Delete ${s.name}`} onClick={() => setDeleteTarget(s)}>Delete</button>
-                        )}
-                      </div>
-                      )}
-                      {open && (
-                        <div className="staff-profile">
-                          <div className="staff-profile-row">
-                            <span className="staff-profile-key">Email</span>
-                            <div className="staff-profile-value-container">
-                              {s.personal_email
-                                ? <button className="staff-profile-val" title="Tap to copy" onClick={() => copyText(s.personal_email)}>{s.personal_email}</button>
-                                : <span className="staff-profile-empty">— none on file —</span>}
-                            </div>
-                          </div>
-                          <div className="staff-profile-row">
-                            <span className="staff-profile-key">Phone</span>
-                            <div className="staff-profile-value-container">
-                              {s.phone
-                                ? <button className="staff-profile-val" title="Tap to copy" onClick={() => copyText(s.phone)}>{s.phone}</button>
-                                : <span className="staff-profile-empty">— none on file —</span>}
-                            </div>
-                          </div>
-                          <div className="staff-profile-row">
-                            <span className="staff-profile-key">Status</span>
-                            <span className={`staff-profile-status ${s.registered ? "reg-yes" : "reg-no"}`}>
-                              {s.registered ? "Registered" : "Not yet registered"}
-                            </span>
-                          </div>
-                          <div className="staff-profile-row">
-                            <span className="staff-profile-key"></span>
-                            <button className="publish-btn" onClick={() => {
-                              setEditingStaffId(s.id);
-                              setEditingStaffEmail(s.personal_email || "");
-                              setEditingStaffPhone(s.phone || "");
-                            }}>Edit Contact Info</button>
-                          </div>
-                        </div>
-                      )}
-                      </React.Fragment>
-                    );
-                  })}
-                </React.Fragment>
-              );
-            })}
+            {staffDirectory()}
             <div className="template-note">
               Role assignments here drive each person's role picker on the Set Schedule. Deactivating someone hides them
               from the Front of House schedule; BOH/Kitchen/Management rows stay put so the grid stays aligned.
@@ -10350,6 +10819,18 @@ export default function SchedulingHub({ session, onSignOut }) {
               </div>
             </DialogLayer>
           )}
+        </div>
+      )}
+
+      {/* Files: a place for ready-to-print sheets. Nothing is stored or uploaded
+          here yet, and the app doesn't serve any print sheets of its own, so
+          it's an empty state for now. */}
+      {tab === "files" && (
+        <div className="cal-wrap" key="files">
+          <div className="cal-card files-empty">
+            <FolderOpen size={34} aria-hidden="true" />
+            <div>Ready-to-print files will appear here</div>
+          </div>
         </div>
       )}
 
