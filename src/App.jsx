@@ -1468,12 +1468,23 @@ export default function SchedulingHub({ session, onSignOut }) {
   // its collapsible sections (remembered per section).
   const [quickNoteOpen, setQuickNoteOpen] = useState(false);
   const [schedMenu, setSchedMenu] = useState(null); // 'saved' | 'print' | 'status'
-  // Set Schedule on a phone: the week as small chips, one tap opens a cell.
+  // Phones: the Calendar week view uses the short shift codes.
   const [isPhone, setIsPhone] = useState(() => typeof window !== "undefined" && !!window.matchMedia?.("(max-width: 599px)").matches);
   useEffect(() => {
     const mq = window.matchMedia?.("(max-width: 599px)");
     if (!mq) return undefined;
     const on = () => setIsPhone(mq.matches);
+    on();
+    mq.addEventListener("change", on);
+    return () => mq.removeEventListener("change", on);
+  }, []);
+  // Set Schedule: the week as small chips, one tap opens a cell. Phones and an
+  // opened Fold, so its cutoff is wider than isPhone (same as the CSS).
+  const [schedCompact, setSchedCompact] = useState(() => typeof window !== "undefined" && !!window.matchMedia?.("(max-width: 739px)").matches);
+  useEffect(() => {
+    const mq = window.matchMedia?.("(max-width: 739px)");
+    if (!mq) return undefined;
+    const on = () => setSchedCompact(mq.matches);
     on();
     mq.addEventListener("change", on);
     return () => mq.removeEventListener("change", on);
@@ -8433,8 +8444,8 @@ export default function SchedulingHub({ session, onSignOut }) {
         /* ---- iPad portrait: the whole week inside the panel ----
            Seven equal day columns that share the width, instead of columns as
            wide as their longest dropdown. Notes sit under the grid. The
-           portrait test is for the 1024px-wide iPad Pro. Below about 700px
-           (a Fold opened up) the grid scrolls inside its own card. The dropdowns lose
+           portrait test is for the 1024px-wide iPad Pro. Under 740px
+           (a Fold opened up) the chip week takes over. The dropdowns lose
            their arrow here so the longest label always fits. Off while
            the card is being printed or saved as a PDF. */
         @media screen and (min-width: 600px) and (max-width: 900px), screen and (min-width: 901px) and (max-width: 1100px) and (orientation: portrait) {
@@ -8503,44 +8514,6 @@ export default function SchedulingHub({ session, onSignOut }) {
           .cal-week-view .week-table td.shift-cell { padding: 4px 1px; }
           .cal-week-view .shift-chip { box-sizing: border-box; padding: 6px 0; border-radius: 9px; font-size: 11px; }
 
-          /* Set Schedule */
-          .hub:not([data-plain]) .sched-wrap > .cal-card { width: 100%; box-sizing: border-box; padding: 12px 8px; overflow-x: visible; }
-          .hub:not([data-plain]) .sched-wrap .cal-legend { display: none; }
-          .hub:not([data-plain]) .sched-wrap .subtabs { gap: 6px; flex-wrap: nowrap; }
-          .hub:not([data-plain]) .sched-wrap .subtab-btn { flex: 1 1 auto; padding: 8px 4px; font-size: 11.5px; white-space: nowrap; }
-          .sched-wrap .print-header { position: relative; }
-          .sched-wrap .tb-menu-wrap { position: static; }
-          .sched-wrap .tb-menu { top: auto; left: 0; right: 0; margin-top: 40px; background: var(--surface); }
-          .sched-wrap .tb-menu .rs-q-menu-item { min-height: 44px; white-space: normal; }
-          .hub:not([data-plain]) .fm-banner { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 3px; margin-bottom: 14px; }
-          .hub:not([data-plain]) .fm-banner-label { grid-column: 1 / -1; }
-          .hub:not([data-plain]) .fm-chip { min-width: 0; padding: 4px 1px; }
-          .hub:not([data-plain]) .fm-chip-name { font-size: 10.5px; line-height: 1.2; white-space: normal; overflow-wrap: anywhere; }
-
-          .sw-grid { display: flex; flex-direction: column; gap: 3px; margin-bottom: 14px; }
-          .sw-row { display: grid; grid-template-columns: 54px repeat(7, minmax(0, 1fr)); gap: 3px; align-items: center; }
-          .sw-head { position: sticky; top: 0; z-index: 2; padding: 5px 0; font-size: 10px; text-align: center; color: var(--txt2); background: var(--glass-modal); border-radius: 8px; }
-          .sw-head b { display: block; font-size: 12.5px; color: var(--txt); }
-          .sw-head .sw-today, .sw-head .sw-today b { color: var(--accent); }
-          .sw-section { margin-top: 5px; font-family: 'Space Mono', monospace; font-size: 10.5px; font-weight: 700; letter-spacing: 1.5px; text-transform: uppercase; }
-          .sw-name { min-width: 0; font-size: 12px; font-weight: 700; color: var(--txt); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-          .sw-flag { margin-left: 2px; font-size: 9px; font-style: normal; color: var(--accent); }
-          .sw-cell { position: relative; min-width: 0; }
-          .sw-chip {
-            display: flex; flex-direction: column; align-items: center; justify-content: center; width: 100%; height: 34px; padding: 0; box-sizing: border-box;
-            border: 1px solid var(--line2); border-radius: 9px; background: transparent; color: var(--txt2);
-            font-family: 'Manrope', sans-serif; font-size: 13px; font-weight: 800; line-height: 1.1; cursor: pointer; overflow: hidden;
-          }
-          .sw-blocked { background: repeating-linear-gradient(45deg, var(--line), var(--line) 3px, transparent 3px, transparent 7px); }
-          .sw-chip small { font-size: 9px; font-weight: 700; }
-          .sw-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-          .sw-codes { margin: 0 2px 14px; font-size: 12px; line-height: 1.45; color: var(--txt2); }
-          .sw-counts { border-radius: 14px; padding: 12px; background: var(--glass-inner); border: 1px solid var(--glass-inner-border); }
-          .sw-counts-title { font-size: 14px; font-weight: 800; color: var(--txt); margin-bottom: 4px; }
-          .sw-count { display: grid; grid-template-columns: 50px minmax(0, 1fr); gap: 6px; padding: 8px 0; border-top: 1px solid var(--line); }
-          .sw-count-day { font-size: 12px; font-weight: 700; color: var(--txt2); padding-top: 1px; }
-          .sw-count .onshift-line { gap: 3px 10px; }
-
           /* Tip Sheet: one card per person, laid out from the same table
              cells in the same order. Nothing is added, moved or removed. */
           .cal-card:has(> .tip-fit) { padding: 12px 10px; }
@@ -8594,6 +8567,56 @@ export default function SchedulingHub({ session, onSignOut }) {
           .tip-fit .tip-staff-actions > button { flex: 1 1 auto; min-height: 40px; }
           .tip-fit .tip-actions > button { flex: 1 1 40%; justify-content: center; min-height: 42px; }
           .tip-fit .tip-actions .save-status { flex: 1 1 100%; }
+        }
+
+        /* Set Schedule's chip week: phones, and a Fold opened up (under 740px,
+           where the full grid can't fit). Same cutoff as schedCompact. */
+        @media screen and (max-width: 739px) {
+          .hub:not([data-plain]) .sched-wrap > .cal-card { width: 100%; box-sizing: border-box; padding: 12px 8px; overflow-x: visible; }
+          .hub:not([data-plain]) .sched-wrap .cal-legend { display: none; }
+          .hub:not([data-plain]) .sched-wrap .subtabs { gap: 6px; flex-wrap: nowrap; }
+          .hub:not([data-plain]) .sched-wrap .subtab-btn { flex: 1 1 auto; padding: 8px 4px; font-size: 11.5px; white-space: nowrap; }
+          .sched-wrap .print-header { position: relative; }
+          .sched-wrap .tb-menu-wrap { position: static; }
+          .sched-wrap .tb-menu { top: auto; left: 0; right: 0; margin-top: 40px; background: var(--surface); }
+          .sched-wrap .tb-menu .rs-q-menu-item { min-height: 44px; white-space: normal; }
+          .hub:not([data-plain]) .fm-banner { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 3px; margin-bottom: 14px; }
+          .hub:not([data-plain]) .fm-banner-label { grid-column: 1 / -1; }
+          .hub:not([data-plain]) .fm-chip { min-width: 0; padding: 4px 1px; }
+          .hub:not([data-plain]) .fm-chip-name { font-size: 10.5px; line-height: 1.2; white-space: normal; overflow-wrap: anywhere; }
+
+          .sw-grid { display: flex; flex-direction: column; gap: 3px; margin-bottom: 14px; }
+          .sw-row { display: grid; grid-template-columns: 54px repeat(7, minmax(0, 1fr)); gap: 3px; align-items: center; }
+          .sw-head { position: sticky; top: 0; z-index: 2; padding: 5px 0; font-size: 10px; text-align: center; color: var(--txt2); background: var(--glass-modal); border-radius: 8px; }
+          .sw-head b { display: block; font-size: 12.5px; color: var(--txt); }
+          .sw-head .sw-today, .sw-head .sw-today b { color: var(--accent); }
+          .sw-section { margin-top: 5px; font-family: 'Space Mono', monospace; font-size: 10.5px; font-weight: 700; letter-spacing: 1.5px; text-transform: uppercase; }
+          .sw-name { min-width: 0; font-size: 12px; font-weight: 700; color: var(--txt); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+          .sw-flag { margin-left: 2px; font-size: 9px; font-style: normal; color: var(--accent); }
+          .sw-cell { position: relative; min-width: 0; }
+          .sw-chip {
+            display: flex; flex-direction: column; align-items: center; justify-content: center; width: 100%; height: 34px; padding: 0; box-sizing: border-box;
+            border: 1px solid var(--line2); border-radius: 9px; background: transparent; color: var(--txt2);
+            font-family: 'Manrope', sans-serif; font-size: 13px; font-weight: 800; line-height: 1.1; cursor: pointer; overflow: hidden;
+          }
+          .sw-blocked { background: repeating-linear-gradient(45deg, var(--line), var(--line) 3px, transparent 3px, transparent 7px); }
+          .sw-chip small { font-size: 9px; font-weight: 700; }
+          .sw-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+          .sw-codes { margin: 0 2px 14px; font-size: 12px; line-height: 1.45; color: var(--txt2); }
+          .sw-counts { border-radius: 14px; padding: 12px; background: var(--glass-inner); border: 1px solid var(--glass-inner-border); }
+          .sw-counts-title { font-size: 14px; font-weight: 800; color: var(--txt); margin-bottom: 4px; }
+          .sw-count { display: grid; grid-template-columns: 50px minmax(0, 1fr); gap: 6px; padding: 8px 0; border-top: 1px solid var(--line); }
+          .sw-count-day { font-size: 12px; font-weight: 700; color: var(--txt2); padding-top: 1px; }
+          .sw-count .onshift-line { gap: 3px 10px; }
+        }
+        @media screen and (min-width: 600px) and (max-width: 739px) {
+          .hub:not([data-plain]) .sched-wrap > .cal-card { padding: 16px 14px; }
+          .sw-grid { gap: 5px; }
+          .sw-row { grid-template-columns: 84px repeat(7, minmax(0, 1fr)); gap: 5px; }
+          .sw-name { font-size: 13.5px; }
+          .sw-chip { height: 40px; font-size: 14.5px; }
+          .sw-chip small { font-size: 10px; }
+          .sw-count { grid-template-columns: 64px minmax(0, 1fr); }
         }
       `}</style>
 
@@ -9880,8 +9903,8 @@ export default function SchedulingHub({ session, onSignOut }) {
                   })}
                 </div>
 
-                {!schedPlain && !isPhone && schedLegend()}
-                {isPhone && !schedPlain ? schedPhoneWeek() : (
+                {!schedPlain && !schedCompact && schedLegend()}
+                {schedCompact && !schedPlain ? schedPhoneWeek() : (
                 <table className={`week-table ${scheduleFrozen ? "schedule-locked" : ""} ${schedPlain ? "" : "sched-live"}`}>
                   <thead>
                     <tr>
@@ -9919,8 +9942,8 @@ export default function SchedulingHub({ session, onSignOut }) {
                     Pick a shift from each cell's dropdown. ("3p – Close" shows as "Yes" for Jenny &amp; Ajuma.) Freddy works both — scheduling one section blocks the other that day.
                   </span>
                 </div>
-                {!schedPlain && !isPhone && schedLegend()}
-                {isPhone && !schedPlain ? schedPhoneWeek() : (
+                {!schedPlain && !schedCompact && schedLegend()}
+                {schedCompact && !schedPlain ? schedPhoneWeek() : (
                 <table className={`week-table ${scheduleFrozen ? "schedule-locked" : ""} ${schedPlain ? "" : "sched-live"}`}>
                   <thead>
                     <tr>
@@ -9955,8 +9978,8 @@ export default function SchedulingHub({ session, onSignOut }) {
                   <span className="legend-item">Management</span>
                   <span className="legend-item" style={{ marginLeft: "auto" }}>Click a cell to toggle: Off ↔ FM (Floor Manager) · managers with the Expo role pick from a dropdown</span>
                 </div>
-                {!schedPlain && !isPhone && schedLegend()}
-                {isPhone && !schedPlain ? schedPhoneWeek() : (
+                {!schedPlain && !schedCompact && schedLegend()}
+                {schedCompact && !schedPlain ? schedPhoneWeek() : (
                 <table className={`week-table ${scheduleFrozen ? "schedule-locked" : ""} ${schedPlain ? "" : "sched-live"}`}>
                   <thead>
                     <tr>
@@ -9981,7 +10004,7 @@ export default function SchedulingHub({ session, onSignOut }) {
             )}
           </div>
 
-          {isPhone && schedCellSheet()}
+          {schedCompact && schedCellSheet()}
 
           {/* Standing notes pad. Absolutely positioned in the margin to the
               right of the card, outside scheduleCardRef — the card (and so the
