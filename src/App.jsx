@@ -8430,6 +8430,29 @@ export default function SchedulingHub({ session, onSignOut }) {
         .cell-sheet-fields .cell-select, .cell-sheet-fields .shift-chip { width: 100%; min-height: 48px; padding: 8px 16px; border-radius: 14px; font-size: 16px; }
         .cell-sheet-done { width: 100%; min-height: 46px; margin-top: 16px; font-size: 14px; }
 
+        /* ---- iPad portrait: the whole week inside the panel ----
+           Seven equal day columns that share the width, instead of columns as
+           wide as their longest dropdown. Notes sit under the grid. The
+           portrait test is for the 1024px-wide iPad Pro. Below about 700px
+           (a Fold opened up) the grid scrolls inside its own card. The dropdowns lose
+           their arrow here so the longest label always fits. Off while
+           the card is being printed or saved as a PDF. */
+        @media screen and (min-width: 600px) and (max-width: 900px), screen and (min-width: 901px) and (max-width: 1100px) and (orientation: portrait) {
+          .hub:not([data-plain]) .sched-wrap { flex-direction: column; }
+          .hub:not([data-plain]) .sched-wrap > .cal-card { width: 100%; max-width: 100%; box-sizing: border-box; }
+          .hub:not([data-plain]) .sched-pad-rail { position: static; max-height: none; width: 100%; box-sizing: border-box; padding: 0 18px 14px; }
+          .hub:not([data-plain]) .sched-pad { width: 100%; }
+          .hub:not([data-plain]) .sched-wrap .week-table { table-layout: fixed; min-width: 680px; }
+          .hub:not([data-plain]) .sched-wrap .week-table thead th:first-child { width: 82px; }
+          .hub:not([data-plain]) .sched-wrap .week-table .emp-name { white-space: normal; padding-right: 10px; overflow-wrap: anywhere; }
+          .hub:not([data-plain]) .sched-wrap .week-table td.shift-cell { padding: 6px 2px; }
+          .hub:not([data-plain]) .sched-wrap .cell-stack { align-items: stretch; }
+          .hub:not([data-plain]) .sched-wrap .cell-select, .hub:not([data-plain]) .sched-wrap .cell-select.shift-select, .hub:not([data-plain]) .sched-wrap .cell-select.role-select { width: 100%; box-sizing: border-box; padding: 5px 2px; letter-spacing: -0.2px; -webkit-appearance: none; appearance: none; text-align: center; text-align-last: center; }
+          .hub:not([data-plain]) .onshift td { padding: 12px 2px 6px; }
+          .hub:not([data-plain]) .onshift-box { padding: 8px 6px 9px; font-size: 11px; }
+          .hub:not([data-plain]) .onshift-role { gap: 4px; }
+        }
+
         /* ==================================================================
            PHONES (colors-and-mobile, 2026-12-31): under 600px, down to the
            344px outer screen of a Fold. Screen only. Two captures are taken
@@ -9573,7 +9596,10 @@ export default function SchedulingHub({ session, onSignOut }) {
                         <td className="emp-name">{p.name}</td>
                         {activeWeek.map((d) => {
                           const shift = personShiftFor(p.name, d, patternsForDate(d), overrides);
-                          const meta = SHIFT_META[shift.type] || SHIFT_META.OFF;
+                          // Through shiftLabelForType, so RO and shifts added in
+                          // Manage Shifts show their own label (they aren't in
+                          // SHIFT_META, and used to read "Off" here).
+                          const label = shiftLabelForType(shift.type);
                           // Off reads as a recessive dot rather than a chip;
                           // everything else is a solid #1a1a1a chip inked in the
                           // role actually worked (so Akira's bar cover reads as
@@ -9582,14 +9608,14 @@ export default function SchedulingHub({ session, onSignOut }) {
                           const chipStyle =
                             shift.type === "GAP"
                               ? GAP_CHIP_STYLE
-                              : cutChipStyle(shiftLabelForType(shift.type));
+                              : cutChipStyle(label);
                           return (
                             <td key={d.iso} className={`shift-cell ${d.isToday ? "today-col" : ""}`}>
                               {isOff ? (
                                 <span className="cal-week-off" aria-label="Off">·</span>
                               ) : (
                                 <span className="shift-chip" style={chipStyle}>
-                                  {isPhone ? shortShiftCode(shiftLabelForType(shift.type)) : meta.label}
+                                  {isPhone ? shortShiftCode(label) : label}
                                   {shift.swap && <span className="swap-ribbon">SWAP</span>}
                                 </span>
                               )}
